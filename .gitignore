@@ -1,0 +1,39 @@
+# Secrets & environment variables
+.env
+*.env
+*.env.local
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Browser profiles, cookies & auth artifacts
+BrowserProfiles/
+*cookies*
+*session_state*
+*.pem
+*.key
+
+# Runtime data, DuckDB, locks & confidential exports (keep seed templates only)
+data/raw/
+data/*.duckdb
+data/*.duckdb.wal
+data/*.duckdb.tmp
+data/*.lock
+data/*.write.lock
+data/excel/*.xlsx
+*.xlsx
+!data/seed/*
+
+# Logs, scratch & OS
+*.log
+RUN_SUMMARY.txt
+scratch/
+.DS_Store
+Thumbs.db

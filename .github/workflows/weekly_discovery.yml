@@ -1,0 +1,32 @@
+name: Weekly Competitor Discovery (Mon ICT 08:00)
+
+on:
+  schedule:
+    # Monday 08:00 Asia/Ho_Chi_Minh (UTC+7) -> 01:00 UTC
+    - cron: "0 1 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: market-intel-db-write
+  cancel-in-progress: false
+
+jobs:
+  weekly-discovery:
+    if: github.event_name == 'workflow_dispatch' || vars.CLOUD_AUTOMATION_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - run: pip install -r requirements.txt
+      - name: Run Weekly Discovery & Shop Competitor Refresh
+        env:
+          TZ: Asia/Ho_Chi_Minh
+          ADDLIVETAG_API_KEY: ${{ secrets.ADDLIVETAG_API_KEY }}
+          DB_PATH: ${{ secrets.DB_PATH }}
+        run: |
+          python -m src.autonomous.runner --mode weekly_discovery --budget 5 --max-items 200
+          python -m src.autonomous.runner --mode weekly_shop_refresh --budget 5 --max-items 100
