@@ -150,3 +150,49 @@ def test_relevant_competitors_excludes_unrelated_products():
     assert rel.item(0, "match_tier") == "EXACT_MATCH"
     assert classify_seller_tier("official_or_brand_store", "NexGard Official") == "OFFICIAL"
     assert classify_seller_tier("marketplace_seller", "Boss Yêu Pet") == "UNVERIFIED_RESELLER"
+
+
+def test_v21_generic_discovery_validation_and_multi_brand(tmp_path: Path):
+    from src.config import ResearchConfig
+    from src.intelligence.shop_benchmark import discover_shop_products, suggest_generic_keywords
+
+    # 1. Suggest generic keywords without hardcoding any brand
+    gk = suggest_generic_keywords(
+        product_names=["Sữa tắm trị nấm ngứa cho chó mèo 500ml", "Sữa tắm trị nấm khử mùi 500ml"],
+        brand_names=["Dorrikey"],
+        category_name="Pet Health",
+        limit=3,
+    )
+    assert len(gk) >= 1
+    assert all("dorrikey" not in k.lower() for k in gk)
+
+    db_file = tmp_path / "v21_test.duckdb"
+    with MarketRepository(db_file) as repo:
+        # 2. Invalid shop rejected cleanly
+        inv = discover_shop_products(repo, "!!!")
+        assert inv["status"] == "INVALID_SHOP"
+        assert inv["shop_resolved"] is False
+
+        # 3. Multi-shop + multi-brand profile persistence
+        cfg1 = ResearchConfig(
+            config_id="BRAND_A",
+            reference_brands=["NexGard"],
+            specific_shop_ids=["959222388", "39373808"],
+            seed_keywords=["NexGard"],
+        )
+        cfg2 = ResearchConfig(
+            config_id="BRAND_B",
+            reference_brands=["Dorrikey"],
+            specific_shop_ids=["39373808"],
+            seed_keywords=["sữa tắm"],
+        )
+        repo.upsert_research_config(cfg1)
+        repo.upsert_research_config(cfg2)
+        profs = {p.config_id: p for p in repo.list_research_configs()}
+        assert profs["BRAND_A"].specific_shop_ids == ["959222388", "39373808"]
+        assert profs["BRAND_B"].reference_brands == ["Dorrikey"]
+
+        # 4. Valid shop without DB rows reports LIMITED_COVERAGE (not "0 products")
+        lim = discover_shop_products(repo, "999999999", keywords=[])
+        assert lim["status"] == "LIMITED_COVERAGE"
+        assert "Limited Coverage" in lim["coverage_limitation"]

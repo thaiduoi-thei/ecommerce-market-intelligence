@@ -62,6 +62,7 @@ from src.intelligence.shop_benchmark import (
     get_relevant_competitors_for_product,
     parse_shop_input,
     resolve_shop_identity,
+    suggest_generic_keywords,
 )
 from src.pipeline import run_pipeline
 
@@ -223,13 +224,23 @@ def main() -> None:
                 shops_text = c4.text_area(
                     "Shop IDs / URLs / Usernames (mỗi dòng 1 Shop)",
                     value="\n".join(active_cfg.specific_shop_ids),
-                    height=90,
-                    placeholder="267127101\n959222388",
+                    height=95,
+                    placeholder="959222388\n39373808",
                 )
                 kw_text = c5.text_input(
-                    "Product Names / Seed Keywords (phân cách dấu phẩy)",
+                    "Brand / Product Keywords (phân cách dấu phẩy)",
                     value=", ".join(active_cfg.seed_keywords),
-                    placeholder="Heartgard, NexGard, NexGard Spectra",
+                    placeholder="VD: Heartgard, NexGard",
+                )
+                auto_gen_kws = suggest_generic_keywords(
+                    brand_names=[b.strip() for b in brands_in.split(",") if b.strip()],
+                    category_name=active_cfg.category_name or "Pet Health",
+                    limit=4,
+                )
+                gen_kw_text = c5.text_input(
+                    "Generic Competitor Keywords (không chứa Brand, để tìm đối thủ cùng loại)",
+                    value=", ".join(active_cfg.excluded_keywords) if False else ", ".join(auto_gen_kws),
+                    placeholder="VD: nhỏ gáy thú cưng, viên nhai trị ve",
                 )
 
                 # Official Category Cascade
@@ -258,9 +269,13 @@ def main() -> None:
                 scope_comp = sc3.checkbox("3. Competitor Discovery", value=True)
 
                 b_save, b_run = st.columns(2)
-                shop_lines = [parse_shop_input(ln.strip()).get("value", "") for ln in shops_text.splitlines() if ln.strip()]
-                shop_lines = [s for s in shop_lines if s]
+                shop_lines = [ln.strip() for ln in shops_text.splitlines() if ln.strip()]
                 kw_list = [k.strip() for k in kw_text.split(",") if k.strip()]
+                gen_kw_list = [k.strip() for k in gen_kw_text.split(",") if k.strip()]
+                combined_kws = list(dict.fromkeys(
+                    (kw_list if (scope_own or scope_dist) else [])
+                    + (gen_kw_list if scope_comp else [])
+                )) or kw_list or gen_kw_list
 
                 if b_save.button("Save / Update Profile"):
                     if not _is_write_allowed():
@@ -290,7 +305,7 @@ def main() -> None:
                         with st.spinner("Đang giải mã Shop và thu thập dữ liệu đa kênh..."):
                             shop_reports = []
                             for s_in in shop_lines:
-                                sr = discover_shop_products(repo, s_in, keywords=kw_list, max_items=DEPTH_PRESETS[depth_label])
+                                sr = discover_shop_products(repo, s_in, keywords=combined_kws, category_name=cat_name_sel, max_items=DEPTH_PRESETS[depth_label])
                                 shop_reports.append(sr)
                             cfg_run = ResearchConfig(
                                 config_id=prof_id_in.strip() or "CUSTOM_PROFILE",
@@ -298,9 +313,9 @@ def main() -> None:
                                 category_id=cat_id_sel,
                                 category_name=cat_name_sel,
                                 subcategory_name=subcat_sel,
-                                seed_keywords=kw_list or [cat_name_sel],
+                                seed_keywords=combined_kws or [cat_name_sel],
                                 reference_brands=[b.strip() for b in brands_in.split(",") if b.strip()],
-                                specific_shop_ids=shop_lines,
+                                specific_shop_ids=[parse_shop_input(s).get("value", s) for s in shop_lines],
                                 max_items=DEPTH_PRESETS[depth_label],
                                 category_rules=active_cfg.category_rules,
                             )
@@ -444,7 +459,7 @@ def main() -> None:
         # 2. COMPETITOR BENCHMARK (MULTI-SHOP + DISCOVER SHOP 267127101)
         # ==============================================================
         elif workspace == "Competitor Benchmark":
-            prof_shops = st.session_state.get("active_profile_shops") or ["959222388", "267127101"]
+            prof_shops = st.session_state.get("active_profile_shops") or ["959222388"]
             c1, c2, c3 = st.columns([1.5, 2, 1.2])
             quick_shop = c1.selectbox("Profile Shops", ["(Custom Input)"] + prof_shops)
             default_shop_val = quick_shop if quick_shop != "(Custom Input)" else st.session_state.get("ctx_shop_input", "959222388")
@@ -479,7 +494,9 @@ def main() -> None:
                     d_col2.info("Public View: Mở khóa Admin trong Settings để chạy Live Discovery hoặc import Product URLs.")
                 last_sd = st.session_state.get("last_shop_disc")
                 if last_sd and last_sd.get("shop_id") == sid:
-                    if last_sd.get("coverage_limitation"):
+                    if last_sd.get("status") == "INVALID_SHOP":
+                        st.error(last_sd.get("coverage_limitation") or "Shop ID / URL không hợp lệ.")
+                    elif last_sd.get("coverage_limitation"):
                         st.info(last_sd["coverage_limitation"])
                     else:
                         st.success(f"Đã thu thập {last_sd['listings_collected']} sản phẩm ({last_sd['verified_shop_listings']} thuộc Shop {sid}).")

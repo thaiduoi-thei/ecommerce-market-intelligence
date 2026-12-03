@@ -776,41 +776,109 @@ def get_relevant_competitors_for_product(
     return pl.DataFrame(out_rows).sort(["confidence_score", "listing_price"], descending=[True, False])
 
 
+def suggest_generic_keywords(
+    product_names: list[str] | None = None,
+    brand_names: list[str] | None = None,
+    category_name: str = "",
+    limit: int = 5,
+) -> list[str]:
+    """
+    Auto-suggest generic (non-brand) product/use-case keywords from product titles and category.
+    Never hardcodes any specific brand.
+    """
+    from src.intelligence.adaptive_discovery import generate_initial_keywords
+
+    brands_low = {b.strip().lower() for b in (brand_names or []) if b and b.strip()}
+    stop = {"cho", "mèo", "chó", "dành", "phòng", "trị", "viên", "hộp", "tuýp", "ống", "combo", "chính", "hãng", "size", "kg", "ml", "gr", "loại"} | brands_low
+    token_counts: dict[str, int] = {}
+    for pname in (product_names or [])[:30]:
+        clean = re.sub(r"[\[\]\(\),.\-–/!?:]+", " ", str(pname).replace("\xa0", " "))
+        words = [w.strip() for w in clean.split() if len(w.strip()) >= 3 and not w.strip().isdigit() and w.strip().lower() not in stop]
+        for i in range(len(words) - 1):
+            bg = f"{words[i]} {words[i+1]}".lower()
+            token_counts[bg] = token_counts.get(bg, 0) + 1
+
+    out: list[str] = [k for k, _ in sorted(token_counts.items(), key=lambda x: x[1], reverse=True)[:limit]]
+    if len(out) < limit and category_name:
+        for gk in generate_initial_keywords(category_name, category_name, category_name):
+            if gk.lower() not in {x.lower() for x in out} and gk.lower() not in brands_low:
+                out.append(gk)
+            if len(out) >= limit:
+                break
+    return out[:limit]
+
+
 def discover_shop_products(
     repo: MarketRepository,
     raw_shop_input: str,
     keywords: list[str] | None = None,
+    category_name: str = "",
     max_items: int = 40,
 ) -> dict[str, Any]:
     """
-    Resolve Shop ID/URL/Username and attempt bounded discovery via Addlivetag search/market.php.
-    Explicitly reports Addlivetag's keyword-index limitation when a shop's listings cannot be pulled directly.
+    Validate & resolve Shop ID/URL/Username and attempt bounded discovery via Addlivetag search/market.php.
+    Explicitly distinguishes INVALID_SHOP, READY_IN_DB, DISCOVERED, and LIMITED_COVERAGE.
     """
-    resolved = resolve_shop_identity(repo, raw_shop_input, allow_live_probe=True)
-    sid = str(resolved.get("shop_id") or parse_shop_input(raw_shop_input).get("value") or "")
+    raw_s = (raw_shop_input or "").strip()
+    parsed = parse_shop_input(raw_s)
+    pval = parsed.get("value", "")
+    is_valid = bool(pval) and (
+        (parsed["type"] == "shop_id" and pval.isdigit() and len(pval) >= 4 and int(pval) > 0)
+        or (parsed["type"] == "username" and bool(re.match(r"^[A-Za-z0-9_.\-]{2,}$", pval)))
+    )
+    if not is_valid:
+        return {
+            "status": "INVALID_SHOP",
+            "shop_resolved": False,
+            "shop_id": "",
+            "shop_name": raw_s,
+            "listings_collected": 0,
+            "verified_shop_listings": 0,
+            "coverage_limitation": f"Shop ID / URL '{raw_s}' không hợp lệ.",
+            "errors": ["INVALID_SHOP_INPUT"],
+        }
+
+    resolved = resolve_shop_identity(repo, raw_s, allow_live_probe=True)
+    sid = str(resolved.get("shop_id") or pval)
     existing_cnt = int(repo.query_df("SELECT COUNT(*) FROM product_master WHERE shop_id = ?", [sid]).item(0, 0)) if sid else 0
 
     if not ADDLIVETAG_API_KEY:
         return {
+            "status": "READY_IN_DB" if existing_cnt > 0 else "LIMITED_COVERAGE",
             "shop_resolved": bool(resolved.get("resolved")),
             "shop_id": sid,
             "shop_name": resolved.get("shop_name") or sid,
             "listings_collected": 0,
             "verified_shop_listings": existing_cnt,
-            "coverage_limitation": "ADDLIVETAG_API_KEY not configured.",
+            "coverage_limitation": "ADDLIVETAG_API_KEY not configured." if existing_cnt == 0 else "",
             "errors": [],
         }
 
     search_kws = [k.strip() for k in (keywords or []) if k.strip()]
     if not search_kws:
-        # Use active research profile keywords or shop name tokens
-        cfg = repo.get_active_research_config("NEXGARD_FRONTLINE_VN") or repo.get_active_research_config()
-        if cfg and cfg.seed_keywords:
-            search_kws = cfg.seed_keywords[:3]
-        elif resolved.get("shop_name") and resolved["shop_name"] != sid:
+        if resolved.get("shop_name") and resolved["shop_name"] != sid:
             search_kws = [resolved["shop_name"]]
+        elif category_name:
+            search_kws = suggest_generic_keywords(category_name=category_name, limit=3)
         else:
-            search_kws = ["NexGard", "Frontline", "Heartgard"]
+            cfg = repo.get_active_research_config()
+            if cfg and cfg.seed_keywords:
+                search_kws = cfg.seed_keywords[:3]
+
+    if not search_kws:
+        return {
+            "status": "READY_IN_DB" if existing_cnt > 0 else "LIMITED_COVERAGE",
+            "shop_resolved": bool(resolved.get("resolved")),
+            "shop_id": sid,
+            "shop_name": resolved.get("shop_name") or sid,
+            "listings_collected": 0,
+            "verified_shop_listings": existing_cnt,
+            "coverage_limitation": (
+                f"Limited Coverage: Addlivetag không hỗ trợ lấy catalog trực tiếp cho Shop {sid} khi chưa có từ khóa/danh mục."
+                if existing_cnt == 0 else ""
+            ),
+            "errors": [],
+        }
 
     collector = AddlivetagShopeeCollector()
     collected_items: dict[str, dict[str, Any]] = {}
@@ -873,12 +941,14 @@ def discover_shop_products(
 
     after_cnt = int(repo.query_df("SELECT COUNT(*) FROM product_master WHERE shop_id = ?", [sid]).item(0, 0)) if sid else 0
     limitation = ""
+    status = "DISCOVERED" if shop_hits > 0 else ("READY_IN_DB" if after_cnt > 0 else "LIMITED_COVERAGE")
     if after_cnt == 0:
         limitation = (
-            f"Addlivetag search/market.php không hỗ trợ lọc trực tiếp theo shop_id={sid} và chưa trả về sản phẩm của Shop này qua từ khóa {', '.join(search_kws[:3])}. "
+            f"Limited Coverage: Addlivetag search/market.php không hỗ trợ lọc trực tiếp theo shop_id={sid} và chưa trả về sản phẩm của Shop này qua từ khóa {', '.join(search_kws[:3])}. "
             "Sử dụng fallback: nhập Product URL của Shop hoặc Excel catalog (trong chế độ Admin/Local)."
         )
     return {
+        "status": status,
         "shop_resolved": bool(resolved.get("resolved")),
         "shop_id": sid,
         "shop_name": resolved.get("shop_name") or sid,
