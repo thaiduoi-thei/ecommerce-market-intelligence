@@ -1,10 +1,11 @@
-"""Commercial 4-Workspace Dashboard for Shopee Vietnam Market Research & Competitor Pricing."""
+"""Market Intelligence V2 — Multi-Brand, Multi-Shop & Smart Benchmarking Dashboard."""
 
 from __future__ import annotations
 
 import importlib
 import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -38,6 +39,7 @@ from src.analytics.queries import (
     get_master_products,
     get_official_categories_by_parent,
     get_product_price_history,
+    get_promotion_records,
     get_run_history,
     get_schedule_job_states,
     get_tracked_history_products,
@@ -45,16 +47,19 @@ from src.analytics.queries import (
 from src.autonomous.campaign import CAMPAIGN_TYPES, get_active_campaign_context
 from src.autonomous.runner import run_autonomous_mode
 from src.collectors.shopee_category_guide import fetch_official_shopee_categories
-from src.config import ADDLIVETAG_API_KEY, DB_PATH, EXCEL_PATH, PUBLIC_READONLY_MODE, ResearchConfig
+from src.config import ADDLIVETAG_API_KEY, ADMIN_PASSWORD, DB_PATH, EXCEL_PATH, PUBLIC_READONLY_MODE, ResearchConfig
 from src.db.repository import MarketRepository
 from src.excel_io.workbook import export_workbook_from_db, import_workbook_to_db
 from src.intelligence.adaptive_discovery import generate_initial_keywords
 from src.intelligence.canonical import enrich_urls_via_addlivetag
 from src.intelligence.product_intel import enrich_product_intelligence
 from src.intelligence.shop_benchmark import (
+    classify_seller_tier,
     compute_shop_benchmarks,
     discover_competitors_for_unmatched,
+    discover_shop_products,
     get_competitor_pairs_for_product,
+    get_relevant_competitors_for_product,
     parse_shop_input,
     resolve_shop_identity,
 )
@@ -74,10 +79,34 @@ NAV_ITEMS = {
 NAV_KEYS = list(NAV_ITEMS.keys())
 
 DEPTH_PRESETS = {
-    "20 sản phẩm": 20,
-    "40 sản phẩm": 40,
-    "100 sản phẩm": 100,
+    "Quick (20 items)": 20,
+    "Standard (40 items)": 40,
+    "Deep (100 items)": 100,
 }
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _load_cached_master(_db_str: str) -> pl.DataFrame:
+    with MarketRepository(DB_PATH) as r:
+        return get_master_products(r, category_filter="All")
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _load_cached_categories(_db_str: str) -> list[str]:
+    with MarketRepository(DB_PATH) as r:
+        return get_available_categories(r)
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _load_cached_tracked(_db_str: str) -> pl.DataFrame:
+    with MarketRepository(DB_PATH) as r:
+        return get_tracked_history_products(r)
+
+
+def _is_write_allowed() -> bool:
+    if not PUBLIC_READONLY_MODE:
+        return True
+    return bool(st.session_state.get("admin_unlocked", False))
 
 
 def _fmt_vn_time(raw: object) -> str:
@@ -123,24 +152,19 @@ def _fmt_vnd(val: object) -> str:
         return "—"
 
 
-def _derive_keywords_from_shop(shop_input: str, resolved_name: str = "") -> list[str]:
-    raw = resolved_name or parse_shop_input(shop_input).get("value", "")
-    tokens = [
-        t
-        for t in re.split(r"[\s_\-\.\&/]+", raw)
-        if len(t) >= 3 and t.lower() not in {"vn", "viet", "nam", "việt", "official", "store", "shop", "https", "shopee"}
-    ]
-    return [" ".join(tokens[:3])] if tokens else []
-
-
-def _switch_workspace(target_nav_key: str, shop_input: str | None = None, product_key: str | None = None, competitor_key: str | None = None) -> None:
+def _switch_workspace(
+    target_nav_key: str,
+    shop_input: str | None = None,
+    product_key: str | None = None,
+    competitor_keys: list[str] | None = None,
+) -> None:
     st.session_state["pending_nav"] = target_nav_key
     if shop_input is not None:
         st.session_state["ctx_shop_input"] = shop_input
     if product_key is not None:
         st.session_state["ctx_product_key"] = product_key
-    if competitor_key is not None:
-        st.session_state["ctx_competitor_key"] = competitor_key
+    if competitor_keys is not None:
+        st.session_state["ctx_competitor_keys"] = competitor_keys
     st.rerun()
 
 
@@ -155,537 +179,479 @@ def main() -> None:
     if "ctx_shop_input" not in st.session_state:
         st.session_state["ctx_shop_input"] = "959222388"
 
-    with MarketRepository(DB_PATH) as repo:
-        categories = get_available_categories(repo)
+    db_key = str(DB_PATH)
+    df_all = _load_cached_master(db_key)
+    categories = _load_cached_categories(db_key)
 
+    with MarketRepository(DB_PATH) as repo:
         with st.sidebar:
             st.markdown("### Market Intelligence")
-            st.caption("Shopee Vietnam • Commercial")
+            st.caption("Shopee Vietnam • V2")
             nav_choice = st.radio("Workspace", NAV_KEYS, key="nav_choice", label_visibility="collapsed")
             workspace = NAV_ITEMS[nav_choice]
 
             st.markdown("---")
-            st.markdown("**Phạm vi dữ liệu / Scope**")
+            st.markdown("**Phạm vi / Scope**")
             default_cat_idx = categories.index("All") if "All" in categories else 0
             selected_cat = st.selectbox("Danh mục / Category", categories, index=default_cat_idx)
-            df_all = get_master_products(repo, category_filter="All")
             df_scope = df_all if selected_cat == "All" else df_all.filter(pl.col("category_name") == selected_cat)
 
         st.title(workspace)
 
         # ==============================================================
-        # 1. MARKET RESEARCH (3 SEARCH MODES + CONNECTED ACTIONS)
+        # 1. MARKET RESEARCH (MULTI-BRAND / MULTI-SHOP PROFILES + 3 SCOPES)
         # ==============================================================
         if workspace == "Market Research":
-            search_mode = st.radio(
-                "Chế độ tìm kiếm / Search Mode",
-                ["By Shop", "By Category", "By Keyword"],
-                horizontal=True,
+            saved_profiles = repo.list_research_configs()
+            profile_map = {p.config_id: p for p in saved_profiles}
+            profile_opts = list(profile_map.keys()) + ["+ New Profile"]
+            def_prof = "BOEHRINGER_VN" if "BOEHRINGER_VN" in profile_opts else ("NEXGARD_FRONTLINE_VN" if "NEXGARD_FRONTLINE_VN" in profile_opts else 0)
+            def_idx = profile_opts.index(def_prof) if isinstance(def_prof, str) else 0
+
+            p_col1, p_col2 = st.columns([3, 1])
+            sel_prof = p_col1.selectbox("Saved Research Profile", profile_opts, index=def_idx)
+            active_cfg = ResearchConfig(config_id="NEW_BRAND_PROFILE") if sel_prof == "+ New Profile" else profile_map[sel_prof]
+            st.session_state["active_profile_shops"] = active_cfg.specific_shop_ids
+
+            with st.expander("Cấu hình Profile & Multi-Shop Input / Profile Setup", expanded=(sel_prof == "+ New Profile")):
+                c1, c2, c3 = st.columns([1.5, 1.5, 1])
+                prof_id_in = c1.text_input("Profile ID", value=active_cfg.config_id)
+                brands_in = c2.text_input("Brand Name(s)", value=", ".join(active_cfg.reference_brands), placeholder="VD: Boehringer, NexGard, Frontline")
+                platform_in = c3.selectbox("Platform", ["shopee_vn"], index=0)
+
+                c4, c5 = st.columns(2)
+                shops_text = c4.text_area(
+                    "Shop IDs / URLs / Usernames (mỗi dòng 1 Shop)",
+                    value="\n".join(active_cfg.specific_shop_ids),
+                    height=90,
+                    placeholder="267127101\n959222388",
+                )
+                kw_text = c5.text_input(
+                    "Product Names / Seed Keywords (phân cách dấu phẩy)",
+                    value=", ".join(active_cfg.seed_keywords),
+                    placeholder="Heartgard, NexGard, NexGard Spectra",
+                )
+
+                # Official Category Cascade
+                l1_df = get_official_categories_by_parent(repo, level=1)
+                cat_id_sel, cat_name_sel, subcat_sel = active_cfg.category_id or "100631", active_cfg.category_name or "Pet Health", active_cfg.subcategory_name or ""
+                if not l1_df.is_empty():
+                    cl1, cl2, cdep = st.columns([2, 2, 1])
+                    l1_opts = {str(r["category_name"]): r for r in l1_df.iter_rows(named=True)}
+                    sel_l1 = cl1.selectbox("Official Category (L1)", ["(Keep Profile)"] + list(l1_opts.keys()))
+                    if sel_l1 != "(Keep Profile)":
+                        r1 = l1_opts[sel_l1]
+                        cat_id_sel, cat_name_sel = str(r1["category_id"]), str(r1["category_name"])
+                        l2_df = get_official_categories_by_parent(repo, level=2, parent_id=r1["category_id"])
+                        if not l2_df.is_empty():
+                            l2_opts = {str(r["category_name"]): r for r in l2_df.iter_rows(named=True)}
+                            sel_l2 = cl2.selectbox("Subcategory (L2)", ["(All)"] + list(l2_opts.keys()))
+                            if sel_l2 != "(All)":
+                                subcat_sel = str(l2_opts[sel_l2]["category_name"])
+                    depth_label = cdep.selectbox("Research Depth", list(DEPTH_PRESETS.keys()), index=1)
+                else:
+                    depth_label = st.selectbox("Research Depth", list(DEPTH_PRESETS.keys()), index=1)
+
+                sc1, sc2, sc3 = st.columns(3)
+                scope_own = sc1.checkbox("1. Own Brand / Shop Tracking", value=True)
+                scope_dist = sc2.checkbox("2. Distributor / Reseller Discovery", value=True)
+                scope_comp = sc3.checkbox("3. Competitor Discovery", value=True)
+
+                b_save, b_run = st.columns(2)
+                shop_lines = [parse_shop_input(ln.strip()).get("value", "") for ln in shops_text.splitlines() if ln.strip()]
+                shop_lines = [s for s in shop_lines if s]
+                kw_list = [k.strip() for k in kw_text.split(",") if k.strip()]
+
+                if b_save.button("Save / Update Profile"):
+                    if not _is_write_allowed():
+                        st.warning("Public View: Mở khóa Admin trong Settings để lưu Profile.")
+                    else:
+                        new_cfg = ResearchConfig(
+                            config_id=prof_id_in.strip() or "CUSTOM_PROFILE",
+                            platform=platform_in,
+                            category_id=cat_id_sel,
+                            category_name=cat_name_sel,
+                            subcategory_name=subcat_sel,
+                            seed_keywords=kw_list,
+                            reference_brands=[b.strip() for b in brands_in.split(",") if b.strip()],
+                            specific_shop_ids=shop_lines,
+                            max_items=DEPTH_PRESETS[depth_label],
+                            category_rules=active_cfg.category_rules,
+                        )
+                        repo.upsert_research_config(new_cfg)
+                        st.cache_data.clear()
+                        st.success(f"Đã lưu Profile `{new_cfg.config_id}` ({len(shop_lines)} shops, {len(kw_list)} keywords).")
+                        st.rerun()
+
+                if b_run.button("Run Research / Refresh Profile", type="primary"):
+                    if not _is_write_allowed():
+                        st.warning("Public View: Live API Research bị khóa cho khách công khai để bảo vệ quota & dữ liệu. Vui lòng xem kết quả đã thu thập bên dưới hoặc mở khóa Admin trong Settings.")
+                    else:
+                        with st.spinner("Đang giải mã Shop và thu thập dữ liệu đa kênh..."):
+                            shop_reports = []
+                            for s_in in shop_lines:
+                                sr = discover_shop_products(repo, s_in, keywords=kw_list, max_items=DEPTH_PRESETS[depth_label])
+                                shop_reports.append(sr)
+                            cfg_run = ResearchConfig(
+                                config_id=prof_id_in.strip() or "CUSTOM_PROFILE",
+                                platform=platform_in,
+                                category_id=cat_id_sel,
+                                category_name=cat_name_sel,
+                                subcategory_name=subcat_sel,
+                                seed_keywords=kw_list or [cat_name_sel],
+                                reference_brands=[b.strip() for b in brands_in.split(",") if b.strip()],
+                                specific_shop_ids=shop_lines,
+                                max_items=DEPTH_PRESETS[depth_label],
+                                category_rules=active_cfg.category_rules,
+                            )
+                            run_res = run_pipeline(config=cfg_run, mode="auto", sync_excel=False, repo=repo)
+                            st.cache_data.clear()
+                            st.session_state["last_v2_research"] = {
+                                "shop_reports": shop_reports,
+                                "run_res": run_res,
+                                "kw_list": kw_list,
+                            }
+                            st.rerun()
+
+            # Quick Ad-hoc Search Bar (always usable on cached DB; live API when Admin/Local)
+            st.markdown("---")
+            q_col1, q_col2 = st.columns([3, 1])
+            quick_kw = q_col1.text_input("Tìm nhanh trong danh mục / Quick Filter (Keywords or Shop ID)", placeholder="VD: Heartgard, NexGard, 267127101, 959222388")
+            run_live_kw = q_col2.button("Search Live API", disabled=not _is_write_allowed())
+            if run_live_kw and quick_kw.strip():
+                with st.spinner("Đang thu thập từ Addlivetag API..."):
+                    cfg_q = ResearchConfig(
+                        config_id=active_cfg.config_id,
+                        category_id=cat_id_sel,
+                        category_name=cat_name_sel,
+                        seed_keywords=[k.strip() for k in quick_kw.split(",") if k.strip()],
+                        reference_brands=active_cfg.reference_brands,
+                        max_items=20,
+                        category_rules=active_cfg.category_rules,
+                    )
+                    run_res = run_pipeline(config=cfg_q, mode="auto", sync_excel=False, repo=repo)
+                    st.cache_data.clear()
+                    st.session_state["last_v2_research"] = {"shop_reports": [], "run_res": run_res, "kw_list": cfg_q.seed_keywords}
+                    st.rerun()
+
+            last_v2 = st.session_state.get("last_v2_research")
+            if last_v2:
+                rr = last_v2.get("run_res") or {}
+                if rr:
+                    render_kpi_row([
+                        ("API Records", f"{rr.get('items_discovered', 0):,}"),
+                        ("Products Upserted", f"{rr.get('products_upserted', 0):,}"),
+                        ("Sellers Upserted", f"{rr.get('sellers_upserted', 0):,}"),
+                        ("Mode", str(rr.get("mode", "auto")).upper()),
+                    ])
+                for sr in last_v2.get("shop_reports") or []:
+                    if sr.get("coverage_limitation"):
+                        st.warning(f"Shop `{sr['shop_id']}`: {sr['coverage_limitation']}")
+                    else:
+                        st.success(f"Shop `{sr['shop_id']}` ({sr['shop_name']}): {sr['verified_shop_listings']} listings verified.")
+
+            # Filter view by active profile or quick search
+            view_df = df_all
+            if quick_kw.strip():
+                q_low = quick_kw.strip().lower()
+                view_df = view_df.filter(
+                    pl.col("product_name").str.to_lowercase().str.contains(re.escape(q_low))
+                    | (pl.col("shop_id") == quick_kw.strip())
+                    | pl.col("brand").str.to_lowercase().str.contains(re.escape(q_low))
+                )
+            elif active_cfg.seed_keywords or active_cfg.specific_shop_ids:
+                pats = [re.escape(k.lower()) for k in active_cfg.seed_keywords if k]
+                cond = pl.col("shop_id").is_in(active_cfg.specific_shop_ids) if active_cfg.specific_shop_ids else pl.lit(False)
+                if pats:
+                    cond = cond | pl.col("product_name").str.to_lowercase().str.contains("|".join(pats))
+                filtered_p = view_df.filter(cond)
+                if not filtered_p.is_empty():
+                    view_df = filtered_p
+
+            # Classify into 3 scopes
+            target_sids = set(active_cfg.specific_shop_ids)
+            ref_brands_low = {b.lower() for b in active_cfg.reference_brands}
+            view_enriched = view_df.with_columns([
+                pl.struct(["seller_type", "shop_name"]).map_elements(
+                    lambda r: classify_seller_tier(r["seller_type"], r["shop_name"]), return_dtype=pl.Utf8
+                ).alias("seller_tier"),
+                pl.struct(["pack_size_value", "pack_size_unit"]).map_elements(
+                    lambda r: _fmt_pack(r["pack_size_value"], r["pack_size_unit"]), return_dtype=pl.Utf8
+                ).alias("pack_size"),
+                pl.col("freshness_at").map_elements(_fmt_vn_time, return_dtype=pl.Utf8).alias("updated_vn"),
+            ])
+
+            own_df = view_enriched.filter(pl.col("shop_id").is_in(list(target_sids))) if target_sids else pl.DataFrame()
+            dist_df = view_enriched.filter(
+                (~pl.col("shop_id").is_in(list(target_sids)))
+                & (pl.col("brand").str.to_lowercase().is_in(list(ref_brands_low)) if ref_brands_low else pl.lit(True))
+            )
+            comp_df = view_enriched.filter(
+                (~pl.col("shop_id").is_in(list(target_sids)))
+                & (~pl.col("brand").str.to_lowercase().is_in(list(ref_brands_low)) if ref_brands_low else pl.lit(False))
             )
 
-            shop_in = ""
-            kw_in = ""
-            cat_id_sel, cat_name_sel, subcat_sel = "100631", "Pet Health", ""
-            auto_kw_list: list[str] = []
-
-            if search_mode == "By Category":
-                l1_df = get_official_categories_by_parent(repo, level=1)
-                if not l1_df.is_empty():
-                    c_l1, c_l2, c_lim = st.columns([2, 2, 1])
-                    l1_opts = {str(r["category_name"]): r for r in l1_df.iter_rows(named=True)}
-                    l1_keys = list(l1_opts.keys())
-                    def_l1 = l1_keys.index("Chăm sóc thú cưng") if "Chăm sóc thú cưng" in l1_keys else 0
-                    sel_l1 = c_l1.selectbox("Ngành hàng / Category", l1_keys, index=def_l1)
-                    r1 = l1_opts[sel_l1]
-                    cat_id_sel, cat_name_sel = str(r1["category_id"]), str(r1["category_name"])
-
-                    l2_df = get_official_categories_by_parent(repo, level=2, parent_id=r1["category_id"])
-                    if not l2_df.is_empty():
-                        l2_opts = {str(r["category_name"]): r for r in l2_df.iter_rows(named=True)}
-                        sel_l2 = c_l2.selectbox("Nhóm hàng / Subcategory", ["(Tất cả / All)"] + list(l2_opts.keys()))
-                        if sel_l2 != "(Tất cả / All)":
-                            r2 = l2_opts[sel_l2]
-                            subcat_sel = str(r2["category_name"])
-                            auto_kw_list = generate_initial_keywords(cat_name_sel, r2.get("path_names", ""), subcat_sel)
-                    if not auto_kw_list:
-                        auto_kw_list = generate_initial_keywords(cat_name_sel, r1.get("path_names", ""), cat_name_sel)
-                    depth_label = c_lim.selectbox("Giới hạn / Limit", list(DEPTH_PRESETS.keys()), index=0)
+            t_own, t_dist, t_comp = st.tabs([
+                f"Own Brand / Shops ({own_df.height})",
+                f"Distributors & Resellers ({dist_df.height})",
+                f"Competitors ({comp_df.height})",
+            ])
+            show_cols = ["image_url", "product_name", "brand", "shop_name", "seller_tier", "listing_price", "pack_size", "updated_vn", "product_link"]
+            col_cfg = {
+                "image_url": st.column_config.ImageColumn("Image", width="small"),
+                "product_name": st.column_config.TextColumn("Product", width="large"),
+                "seller_tier": st.column_config.TextColumn("Seller Tier"),
+                "listing_price": st.column_config.NumberColumn("Reference Price", format="%,.0f ₫"),
+                "pack_size": st.column_config.TextColumn("Pack Size"),
+                "updated_vn": st.column_config.TextColumn("Last Updated"),
+                "product_link": st.column_config.LinkColumn("URL", display_text="Open"),
+            }
+            with t_own:
+                if own_df.is_empty():
+                    st.info("Chưa có dữ liệu cho Shop mục tiêu trong bộ lọc hiện tại. Dùng tab Competitor Benchmark để Discover Shop Products.")
                 else:
-                    c_cat, c_lim = st.columns([3, 1])
-                    cat_name_sel = c_cat.text_input("Ngành hàng / Category", value="Pet Health")
-                    depth_label = c_lim.selectbox("Giới hạn / Limit", list(DEPTH_PRESETS.keys()), index=0)
-                    auto_kw_list = [cat_name_sel]
-            elif search_mode == "By Shop":
-                c_s, c_lim = st.columns([3, 1])
-                shop_in = c_s.text_input(
-                    "Shop URL / Username / Shop ID",
-                    placeholder="VD: https://shopee.vn/nexgard_frontline_vn hoặc 959222388",
+                    st.dataframe(own_df.select(show_cols).head(200).to_pandas(), width="stretch", hide_index=True, column_config=col_cfg)
+            with t_dist:
+                st.dataframe(dist_df.select(show_cols).head(200).to_pandas(), width="stretch", hide_index=True, column_config=col_cfg)
+            with t_comp:
+                st.dataframe(comp_df.select(show_cols).head(200).to_pandas(), width="stretch", hide_index=True, column_config=col_cfg)
+
+            if not view_enriched.is_empty():
+                st.markdown("---")
+                prod_choices = {
+                    f"{r['product_name'][:65]} — {r.get('shop_name') or 'Shop'} ({_fmt_vnd(r.get('listing_price'))})": r
+                    for r in view_enriched.head(100).iter_rows(named=True)
+                }
+                c_sel, c_b1, c_b2, c_exp = st.columns([3, 1.2, 1.2, 1.2])
+                chosen_lbl = c_sel.selectbox("Chọn sản phẩm / Select Product", list(prod_choices.keys()), label_visibility="collapsed")
+                chosen_row = prod_choices[chosen_lbl]
+                if c_b1.button("Benchmark →", width="stretch"):
+                    _switch_workspace("⚔️ Competitor Benchmark", shop_input=str(chosen_row.get("shop_id") or "959222388"), product_key=str(chosen_row["product_key"]))
+                if c_b2.button("Track Price →", width="stretch"):
+                    _switch_workspace("📈 Price Tracking", product_key=str(chosen_row["product_key"]))
+                c_exp.download_button(
+                    "Export Excel",
+                    data=df_to_excel_bytes(view_enriched.select(["product_name", "brand", "shop_name", "seller_tier", "listing_price", "pack_size", "updated_vn", "product_link"]).head(500), "Research"),
+                    file_name="market_research_v2.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    width="stretch",
                 )
-                depth_label = c_lim.selectbox("Giới hạn / Limit", list(DEPTH_PRESETS.keys()), index=0)
-            else:
-                c_k, c_lim = st.columns([3, 1])
-                kw_in = c_k.text_input(
-                    "Từ khóa sản phẩm / Product Keywords",
-                    placeholder="VD: NexGard, Frontline, Heartgard",
-                )
-                depth_label = c_lim.selectbox("Giới hạn / Limit", list(DEPTH_PRESETS.keys()), index=0)
 
-            if st.button("Tìm kiếm & Thu thập / Search", type="primary"):
-                kw_list: list[str] = []
-                shop_str = shop_in.strip()
-                resolved_shop: dict = {}
-                warnings_list: list[str] = []
-
-                if search_mode == "By Shop" and not shop_str:
-                    st.error("Vui lòng nhập Shop URL, Username hoặc Shop ID.")
-                elif search_mode == "By Keyword" and not kw_in.strip():
-                    st.error("Vui lòng nhập từ khóa sản phẩm.")
-                else:
-                    with st.spinner("Đang tìm kiếm và thu thập dữ liệu qua Addlivetag API..."):
-                        if search_mode == "By Shop":
-                            resolved_shop = resolve_shop_identity(repo, shop_str, allow_live_probe=True)
-                            if resolved_shop.get("resolved"):
-                                warnings_list.append(
-                                    f"Đã nhận diện Shop: **{resolved_shop['shop_name']}**. Lưu ý: Addlivetag API chỉ trả về sản phẩm theo từ khóa, không hỗ trợ tải toàn bộ danh mục gian hàng."
-                                )
-                            else:
-                                warnings_list.append(
-                                    f"Chưa tìm thấy Shop '{shop_str}' qua API tìm kiếm công khai. Đang tìm các sản phẩm liên quan theo từ khóa."
-                                )
-                            kw_list = _derive_keywords_from_shop(shop_str, resolved_shop.get("shop_name", ""))
-                        elif search_mode == "By Category":
-                            kw_list = auto_kw_list or [subcat_sel or cat_name_sel]
-                        else:
-                            kw_list = [k.strip() for k in kw_in.split(",") if k.strip()]
-
-                        try:
-                            # Enforce server-side cooldown & cap in public deployment mode
-                            if PUBLIC_READONLY_MODE:
-                                import time as _time
-                                last_ts = st.session_state.get("_last_public_api_ts", 0.0)
-                                if _time.time() - last_ts < 60.0:
-                                    raise RuntimeError("Public rate limit: please wait 60s between live API searches (showing cached DB results).")
-                                st.session_state["_last_public_api_ts"] = _time.time()
-                            req_limit = min(DEPTH_PRESETS[depth_label], 20) if PUBLIC_READONLY_MODE else DEPTH_PRESETS[depth_label]
-                            before_keys = set(
-                                repo.query_df("SELECT product_key FROM product_master")["product_key"].to_list()
-                            )
-                            cfg = ResearchConfig(
-                                config_id="interactive_search",
-                                platform="shopee_vn",
-                                category_id=cat_id_sel,
-                                category_name=subcat_sel or cat_name_sel,
-                                subcategory_name=subcat_sel,
-                                seed_keywords=kw_list,
-                                max_items=req_limit,
-                            )
-                            run_res = run_pipeline(config=cfg, mode="auto", sync_excel=False, repo=repo)
-                            after_keys = set(
-                                repo.query_df("SELECT product_key FROM product_master")["product_key"].to_list()
-                            )
-                            newly_discovered = len(after_keys - before_keys)
-                            st.session_state["last_search_meta"] = {
-                                "search_mode": search_mode,
-                                "shop_str": shop_str,
-                                "resolved_shop": resolved_shop,
-                                "kw_list": kw_list,
-                                "cat_name": subcat_sel or cat_name_sel,
-                                "run_res": run_res,
-                                "newly_discovered": newly_discovered,
-                                "warnings": warnings_list,
-                                "error": "",
-                            }
-                        except Exception as exc:
-                            st.session_state["last_search_meta"] = {
-                                "search_mode": search_mode,
-                                "shop_str": shop_str,
-                                "resolved_shop": resolved_shop,
-                                "kw_list": kw_list,
-                                "cat_name": subcat_sel or cat_name_sel,
-                                "run_res": {},
-                                "newly_discovered": 0,
-                                "warnings": warnings_list,
-                                "error": str(exc),
-                            }
-
-            meta = st.session_state.get("last_search_meta")
-            if meta:
-                if meta.get("error"):
-                    st.error(f"Lỗi thu thập dữ liệu: {meta['error']}")
-                else:
-                    for w in meta.get("warnings", []):
-                        st.info(w)
-
-                    run_res = meta.get("run_res") or {}
-                    api_returned = int(run_res.get("items_discovered", 0))
-                    newly_disc = int(meta.get("newly_discovered", 0))
-                    updated_cnt = max(int(run_res.get("products_upserted", 0)) - newly_disc, 0)
-
-                    fresh_all = get_master_products(repo, category_filter="All")
-                    res_df = fresh_all
-                    resolved_shop = meta.get("resolved_shop") or {}
-                    kw_list = meta.get("kw_list") or []
-
-                    if meta.get("search_mode") == "By Shop" and resolved_shop.get("resolved"):
-                        sid = str(resolved_shop["shop_id"])
-                        shop_df = fresh_all.filter(pl.col("shop_id") == sid)
-                        if not shop_df.is_empty():
-                            res_df = shop_df
-                        elif kw_list:
-                            pat = "|".join(re.escape(k.lower()) for k in kw_list)
-                            res_df = fresh_all.filter(pl.col("product_name").str.to_lowercase().str.contains(pat))
-                    elif meta.get("search_mode") == "By Category":
-                        cat_target = meta.get("cat_name", "")
-                        cat_df = fresh_all.filter(
-                            (pl.col("category_name") == cat_target)
-                            | (pl.col("subcategory") == cat_target)
-                        )
-                        if not cat_df.is_empty():
-                            res_df = cat_df
-                        elif kw_list:
-                            pat = "|".join(re.escape(k.lower()) for k in kw_list)
-                            res_df = fresh_all.filter(pl.col("product_name").str.to_lowercase().str.contains(pat))
-                    elif kw_list:
-                        pat = "|".join(re.escape(k.lower()) for k in kw_list)
-                        res_df = fresh_all.filter(pl.col("product_name").str.to_lowercase().str.contains(pat))
-
-                    render_kpi_row([
-                        ("API Records Returned", f"{api_returned:,}"),
-                        ("Newly Discovered", f"{newly_disc:,}"),
-                        ("Updated Listings", f"{updated_cnt:,}"),
-                        ("Displayed Results", f"{res_df.height:,}"),
-                    ])
-
-                    if res_df.is_empty():
-                        st.warning("Không tìm thấy sản phẩm phù hợp.")
-                    else:
-                        disp = res_df.with_columns([
-                            pl.struct(["pack_size_value", "pack_size_unit"])
-                            .map_elements(lambda r: _fmt_pack(r["pack_size_value"], r["pack_size_unit"]), return_dtype=pl.Utf8)
-                            .alias("pack_size"),
-                            pl.col("freshness_at")
-                            .map_elements(_fmt_vn_time, return_dtype=pl.Utf8)
-                            .alias("updated_vn"),
-                            pl.col("brand").fill_null("—").alias("brand_disp"),
-                            pl.col("shop_name").fill_null("—").alias("shop_disp"),
-                        ]).select([
-                            "image_url",
-                            "product_name",
-                            "brand_disp",
-                            "shop_disp",
-                            "listing_price",
-                            "pack_size",
-                            "updated_vn",
-                            "product_link",
-                        ]).head(200)
-
-                        st.dataframe(
-                            disp.to_pandas(),
-                            width="stretch",
-                            hide_index=True,
-                            column_config={
-                                "image_url": st.column_config.ImageColumn("Image", width="small"),
-                                "product_name": st.column_config.TextColumn("Product", width="large"),
-                                "brand_disp": st.column_config.TextColumn("Brand"),
-                                "shop_disp": st.column_config.TextColumn("Shop"),
-                                "listing_price": st.column_config.NumberColumn("Selling Price", format="%,.0f ₫"),
-                                "pack_size": st.column_config.TextColumn("Pack Size"),
-                                "updated_vn": st.column_config.TextColumn("Last Updated"),
-                                "product_link": st.column_config.LinkColumn("URL", display_text="Open"),
-                            },
-                        )
-
-                        # Connected Workflow Actions
-                        st.markdown("---")
-                        prod_choices = {
-                            f"{r['product_name'][:65]} — {r.get('shop_name') or 'Shop'} ({_fmt_vnd(r.get('listing_price'))})": r
-                            for r in res_df.head(100).iter_rows(named=True)
-                        }
-                        c_sel, c_b1, c_b2, c_exp = st.columns([3, 1.2, 1.2, 1.2])
-                        chosen_lbl = c_sel.selectbox("Chọn sản phẩm thao tác / Select Product", list(prod_choices.keys()), label_visibility="collapsed")
-                        chosen_row = prod_choices[chosen_lbl]
-                        if c_b1.button("Benchmark Product →", width="stretch"):
-                            _switch_workspace(
-                                "⚔️ Competitor Benchmark",
-                                shop_input=str(chosen_row.get("shop_id") or "959222388"),
-                                product_key=str(chosen_row["product_key"]),
-                            )
-                        if c_b2.button("Track Price →", width="stretch"):
-                            _switch_workspace(
-                                "📈 Price Tracking",
-                                product_key=str(chosen_row["product_key"]),
-                            )
-                        c_exp.download_button(
-                            "Export Excel (.xlsx)",
-                            data=df_to_excel_bytes(disp.drop("image_url"), "SearchResults"),
-                            file_name="market_research_results.xlsx",
-                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            width="stretch",
-                        )
+            with st.expander("View Research History", expanded=False):
+                st.dataframe(get_run_history(repo, limit=15).to_pandas(), width="stretch", hide_index=True)
 
         # ==============================================================
-        # 2. COMPETITOR BENCHMARK (DEDUPED CHART + DISCOVERY + MAPPING)
+        # 2. COMPETITOR BENCHMARK (MULTI-SHOP + DISCOVER SHOP 267127101)
         # ==============================================================
         elif workspace == "Competitor Benchmark":
-            c1, c2 = st.columns([2, 1])
-            shop_in = c1.text_input(
-                "Target Shop (ID / URL / Username)",
-                value=st.session_state.get("ctx_shop_input", "959222388"),
-            )
+            prof_shops = st.session_state.get("active_profile_shops") or ["959222388", "267127101"]
+            c1, c2, c3 = st.columns([1.5, 2, 1.2])
+            quick_shop = c1.selectbox("Profile Shops", ["(Custom Input)"] + prof_shops)
+            default_shop_val = quick_shop if quick_shop != "(Custom Input)" else st.session_state.get("ctx_shop_input", "959222388")
+            shop_in = c2.text_input("Target Shop (ID / URL / Username)", value=default_shop_val)
             st.session_state["ctx_shop_input"] = shop_in
-            match_mode = c2.selectbox(
-                "Chế độ so sánh / Matching Mode",
-                ["Exact Product Match", "Alternative Product Benchmark"],
-            )
+            match_mode = c3.selectbox("Matching Mode", ["Exact Product Match", "Alternative Product Benchmark"])
 
-            resolved = resolve_shop_identity(repo, shop_in, allow_live_probe=True)
-            if not resolved.get("resolved"):
-                st.warning(resolved.get("reason", "Không tìm thấy Target Shop."))
-            else:
-                sid = resolved["shop_id"]
-                st.markdown(f"**Target Shop:** {resolved['shop_name']} (`{sid}`)")
+            resolved = resolve_shop_identity(repo, shop_in, allow_live_probe=False)
+            sid = str(resolved.get("shop_id") or parse_shop_input(shop_in).get("value") or "")
+            bench_df, b_sum, cand_df = compute_shop_benchmarks(df_all, target_shop_id=sid, matching_mode=match_mode)
 
-                bench_df, b_sum, cand_df = compute_shop_benchmarks(
-                    df_all,
-                    target_shop_id=sid,
-                    matching_mode=match_mode,
+            st.markdown(f"**Target Shop:** {resolved.get('shop_name') or sid} (`{sid}`)")
+            render_kpi_row([
+                ("Target SKUs", f"{b_sum['total_target_products']:,}"),
+                ("Exact Matches", f"{b_sum['matched_products']:,} ({b_sum['matching_coverage_pct']}%)"),
+                ("Alternative Candidates", f"{b_sum.get('fuzzy_candidates_count', 0):,}"),
+                ("Mode", "Exact" if match_mode == "Exact Product Match" else "Alternative"),
+            ])
+
+            if bench_df.is_empty():
+                st.warning(
+                    f"Shop `{sid}` hiện có 0 sản phẩm trong cơ sở dữ liệu (thiếu coverage, không đồng nghĩa Shop không bán hàng)."
                 )
+                d_col1, d_col2 = st.columns([1.5, 2.5])
+                if d_col1.button("Discover / Fetch Shop Products", type="primary", disabled=not _is_write_allowed()):
+                    with st.spinner(f"Đang thử thu thập sản phẩm cho Shop {sid} qua Addlivetag API..."):
+                        d_res = discover_shop_products(repo, shop_in)
+                        st.cache_data.clear()
+                        st.session_state["last_shop_disc"] = d_res
+                        st.rerun()
+                if not _is_write_allowed():
+                    d_col2.info("Public View: Mở khóa Admin trong Settings để chạy Live Discovery hoặc import Product URLs.")
+                last_sd = st.session_state.get("last_shop_disc")
+                if last_sd and last_sd.get("shop_id") == sid:
+                    if last_sd.get("coverage_limitation"):
+                        st.info(last_sd["coverage_limitation"])
+                    else:
+                        st.success(f"Đã thu thập {last_sd['listings_collected']} sản phẩm ({last_sd['verified_shop_listings']} thuộc Shop {sid}).")
 
-                render_kpi_row([
-                    ("Target SKUs", f"{b_sum['total_target_products']:,}"),
-                    ("Exact Matches", f"{b_sum['matched_products']:,} ({b_sum['matching_coverage_pct']}%)"),
-                    ("Alternative Candidates", f"{b_sum.get('fuzzy_candidates_count', 0):,}"),
-                    ("Mode", "Exact" if match_mode == "Exact Product Match" else "Alternative"),
+                if _is_write_allowed():
+                    with st.form("import_shop_urls_fallback"):
+                        urls_in = st.text_area("Fallback: Nhập Shopee Product URLs của Shop này (mỗi link 1 dòng)", placeholder="https://shopee.vn/product/267127101/...")
+                        if st.form_submit_button("Fetch & Save Shop Products"):
+                            if urls_in.strip():
+                                with st.spinner("Đang enrich từ Addlivetag batch API..."):
+                                    u_df = enrich_urls_via_addlivetag(urls_in.strip(), category_name="Pet Health")
+                                if u_df.is_empty():
+                                    st.error("Không lấy được dữ liệu từ các URL đã nhập.")
+                                else:
+                                    cfg_u = repo.get_active_research_config("BOEHRINGER_VN") or ResearchConfig()
+                                    enr = enrich_product_intelligence(u_df, cfg_u)
+                                    repo.run_write_with_retry(lambda: (repo.upsert_sellers(enr), repo.upsert_products(enr), repo.upsert_variants(enr)))
+                                    st.cache_data.clear()
+                                    st.success(f"Đã lưu {enr.height} sản phẩm vào Product Master.")
+                                    st.rerun()
+            else:
+                meta_cols = (
+                    df_all.filter(pl.col("shop_id") == sid)
+                    .select(["product_key", "image_url", "pack_size_value", "pack_size_unit", "product_link"])
+                    .unique(subset=["product_key"])
+                )
+                view_b = bench_df.join(meta_cols, on="product_key", how="left").with_columns([
+                    pl.struct(["pack_size_value", "pack_size_unit"])
+                    .map_elements(lambda r: _fmt_pack(r["pack_size_value"], r["pack_size_unit"]), return_dtype=pl.Utf8)
+                    .alias("pack_size"),
+                    pl.col("freshness_at").map_elements(_fmt_vn_time, return_dtype=pl.Utf8).alias("updated_vn"),
                 ])
 
-                if bench_df.is_empty():
-                    st.info("Chưa có sản phẩm cho Shop này.")
-                else:
-                    meta_cols = (
-                        df_all.filter(pl.col("shop_id") == sid)
-                        .select(["product_key", "image_url", "pack_size_value", "pack_size_unit", "product_link"])
-                        .unique(subset=["product_key"])
+                only_matched = st.checkbox("Chỉ hiển thị sản phẩm đã khớp đối thủ / Show Matched Only", value=False)
+                table_src = view_b.filter(pl.col("comp_seller_count") > 0) if only_matched else view_b
+
+                st.dataframe(
+                    table_src.select(["image_url", "product_name", "target_price", "comp_shop_name", "comp_selling_price", "price_gap_pct"]).to_pandas(),
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "image_url": st.column_config.ImageColumn("Image", width="small"),
+                        "product_name": st.column_config.TextColumn("Product", width="large"),
+                        "target_price": st.column_config.NumberColumn("Our Selling Price", format="%,.0f ₫"),
+                        "comp_shop_name": st.column_config.TextColumn("Competitor Shop"),
+                        "comp_selling_price": st.column_config.NumberColumn("Competitor Selling Price", format="%,.0f ₫"),
+                        "price_gap_pct": st.column_config.NumberColumn("Price Gap %", format="%+.1f%%"),
+                    },
+                )
+
+                export_df = table_src.select([
+                    "product_name", "pack_size", "target_price", "comp_shop_name", "comp_product_name",
+                    "comp_selling_price", "price_gap_vnd", "price_gap_pct", "price_index", "updated_vn", "product_link", "comp_product_link",
+                ])
+                st.download_button(
+                    "Export Benchmark (.xlsx)",
+                    data=df_to_excel_bytes(export_df, "Benchmark"),
+                    file_name=f"benchmark_{sid}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+
+                st.markdown("---")
+                st.subheader("Chi tiết sản phẩm & Đối chiếu thông minh / Product Details")
+                sorted_b = view_b.sort("comp_seller_count", descending=True)
+                prod_labels = {
+                    f"{'✅ ' if r['comp_seller_count'] > 0 else '⚪ '}{r['product_name'][:75]}": r["product_key"]
+                    for r in sorted_b.iter_rows(named=True)
+                }
+                label_keys = list(prod_labels.keys())
+                ctx_pk = st.session_state.get("ctx_product_key")
+                def_idx = next((i for i, lbl in enumerate(label_keys) if prod_labels[lbl] == ctx_pk), 0)
+                sel_label = st.selectbox("Chọn sản phẩm / Select Product", label_keys, index=def_idx)
+                sel_pk = prod_labels[sel_label]
+                st.session_state["ctx_product_key"] = sel_pk
+
+                sel_row = view_b.filter(pl.col("product_key") == sel_pk).row(0, named=True)
+                pairs_df = get_competitor_pairs_for_product(df_all, sel_pk, sid, matching_mode=match_mode)
+                rel_df = get_relevant_competitors_for_product(df_all, sel_pk, include_category_related=True)
+
+                d1, d2, d3, d4, d5 = st.columns(5)
+                d1.metric("Pack Size", sel_row["pack_size"])
+                d2.metric("Our Price", _fmt_vnd(sel_row["target_price"]))
+                d3.metric("Price Gap VND", f"{sel_row['price_gap_vnd']:+,.0f} ₫" if sel_row["price_gap_vnd"] is not None else "No Verified Match")
+                d4.metric("Price Index", f"{sel_row['price_index']:.1f}" if sel_row["price_index"] is not None else "—")
+                d5.metric("Last Updated", sel_row["updated_vn"])
+
+                u1, u2 = st.columns([3, 1])
+                u1.markdown(f"**Our Product URL:** [{sel_row['product_name'][:55]}...]({sel_row['product_link']})" if sel_row.get("product_link") else "**Our Product URL:** —")
+                top_comp_keys = pairs_df["product_key"].to_list()[:3] if not pairs_df.is_empty() else (rel_df["product_key"].to_list()[:3] if not rel_df.is_empty() else [])
+                if u2.button("Track Price →", width="stretch"):
+                    _switch_workspace("📈 Price Tracking", product_key=sel_pk, competitor_keys=top_comp_keys)
+
+                if not pairs_df.is_empty():
+                    seller_best = pairs_df.group_by("shop_name").agg(pl.col("listing_price").min().alias("lowest_price")).sort("lowest_price")
+                    chart_rows = [{"Người bán": f"Our Shop ({(resolved.get('shop_name') or sid)[:18]})", "Giá bán (VND)": float(sel_row["target_price"])}]
+                    for sr in seller_best.iter_rows(named=True):
+                        chart_rows.append({"Người bán": str(sr["shop_name"] or "Competitor")[:24], "Giá bán (VND)": float(sr["lowest_price"])})
+                    fig = px.bar(
+                        pl.DataFrame(chart_rows).to_pandas(),
+                        x="Người bán",
+                        y="Giá bán (VND)",
+                        color="Người bán",
+                        barmode="group",
+                        title="So sánh giá bán thấp nhất theo Shop / Lowest Verified Price per Seller",
+                        color_discrete_sequence=THEME["chart_palette"],
+                        template=THEME["plotly_template"],
                     )
-                    view_b = bench_df.join(meta_cols, on="product_key", how="left").with_columns([
-                        pl.struct(["pack_size_value", "pack_size_unit"])
-                        .map_elements(lambda r: _fmt_pack(r["pack_size_value"], r["pack_size_unit"]), return_dtype=pl.Utf8)
-                        .alias("pack_size"),
-                        pl.col("freshness_at")
-                        .map_elements(_fmt_vn_time, return_dtype=pl.Utf8)
-                        .alias("updated_vn"),
-                    ])
+                    fig.update_layout(margin=dict(l=16, r=16, t=40, b=16), height=300, showlegend=False)
+                    fig.update_yaxes(tickformat=",.0f")
+                    st.plotly_chart(fig, width="stretch")
 
-                    only_matched = st.checkbox("Chỉ hiển thị sản phẩm đã khớp đối thủ / Show Matched Only", value=False)
-                    table_src = view_b.filter(pl.col("comp_seller_count") > 0) if only_matched else view_b
-
-                    main_cols = table_src.select([
-                        "image_url",
-                        "product_name",
-                        "target_price",
-                        "comp_shop_name",
-                        "comp_selling_price",
-                        "price_gap_pct",
-                    ])
-                    st.dataframe(
-                        main_cols.to_pandas(),
-                        width="stretch",
-                        hide_index=True,
-                        column_config={
-                            "image_url": st.column_config.ImageColumn("Image", width="small"),
-                            "product_name": st.column_config.TextColumn("Product", width="large"),
-                            "target_price": st.column_config.NumberColumn("Our Selling Price", format="%,.0f ₫"),
-                            "comp_shop_name": st.column_config.TextColumn("Competitor Shop"),
-                            "comp_selling_price": st.column_config.NumberColumn("Competitor Selling Price", format="%,.0f ₫"),
-                            "price_gap_pct": st.column_config.NumberColumn("Price Gap %", format="%+.1f%%"),
-                        },
-                    )
-
-                    export_df = table_src.select([
-                        "product_name",
-                        "pack_size",
-                        "target_price",
-                        "comp_shop_name",
-                        "comp_product_name",
-                        "comp_selling_price",
-                        "price_gap_vnd",
-                        "price_gap_pct",
-                        "price_index",
-                        "updated_vn",
-                        "product_link",
-                        "comp_product_link",
-                    ])
-                    st.download_button(
-                        "Export Benchmark (.xlsx)",
-                        data=df_to_excel_bytes(export_df, "Benchmark"),
-                        file_name=f"benchmark_{sid}.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    )
-
-                    # Product Details + Non-Stacking Chart + Actions
-                    st.markdown("---")
-                    st.subheader("Chi tiết sản phẩm & So sánh đối thủ / Product Details")
-
-                    sorted_b = view_b.sort("comp_seller_count", descending=True)
-                    prod_labels = {
-                        f"{'✅ ' if r['comp_seller_count'] > 0 else '⚪ '}{r['product_name'][:75]}": r["product_key"]
-                        for r in sorted_b.iter_rows(named=True)
-                    }
-                    label_keys = list(prod_labels.keys())
-                    ctx_pk = st.session_state.get("ctx_product_key")
-                    def_idx = next((i for i, lbl in enumerate(label_keys) if prod_labels[lbl] == ctx_pk), 0)
-                    sel_label = st.selectbox("Chọn sản phẩm / Select Product", label_keys, index=def_idx)
-                    sel_pk = prod_labels[sel_label]
-                    st.session_state["ctx_product_key"] = sel_pk
-
-                    sel_row = view_b.filter(pl.col("product_key") == sel_pk).row(0, named=True)
-                    pairs_df = get_competitor_pairs_for_product(df_all, sel_pk, sid, matching_mode=match_mode)
-
-                    d1, d2, d3, d4, d5 = st.columns(5)
-                    d1.metric("Pack Size", sel_row["pack_size"])
-                    d2.metric("Our Price", _fmt_vnd(sel_row["target_price"]))
-                    d3.metric(
-                        "Price Gap VND",
-                        f"{sel_row['price_gap_vnd']:+,.0f} ₫" if sel_row["price_gap_vnd"] is not None else "No Verified Match",
-                    )
-                    d4.metric("Price Index", f"{sel_row['price_index']:.1f}" if sel_row["price_index"] is not None else "—")
-                    d5.metric("Last Updated", sel_row["updated_vn"])
-
-                    u_col1, u_col2, u_col3 = st.columns([2, 2, 1])
-                    u_col1.markdown(
-                        f"**Our Product URL:** [{sel_row['product_name'][:42]}...]({sel_row['product_link']})"
-                        if sel_row.get("product_link") else "**Our Product URL:** —"
-                    )
-                    if not pairs_df.is_empty():
-                        top_c = pairs_df.row(0, named=True)
-                        u_col2.markdown(
-                            f"**Competitor URL:** [{top_c['shop_name']}]({top_c['product_link']})"
-                            if top_c.get("product_link") else "**Competitor URL:** —"
-                        )
-                        if u_col3.button("Track Price →", width="stretch"):
-                            _switch_workspace("📈 Price Tracking", product_key=sel_pk, competitor_key=str(top_c["product_key"]))
-                    else:
-                        u_col2.info("No Verified Match — Chưa có đối thủ khớp chuẩn.")
-                        if u_col3.button("Track Price →", width="stretch"):
-                            _switch_workspace("📈 Price Tracking", product_key=sel_pk)
-
-                    if not pairs_df.is_empty():
-                        # Deduplicate by seller using LOWEST verified comparable price (NEVER stack prices!)
-                        seller_best = (
-                            pairs_df.group_by("shop_name")
-                            .agg(pl.col("listing_price").min().alias("lowest_price"))
-                            .sort("lowest_price")
-                        )
-                        chart_rows = [{
-                            "Người bán": f"Our Shop ({resolved['shop_name'][:18]})",
-                            "Giá bán (VND)": float(sel_row["target_price"]),
-                        }]
-                        for sr in seller_best.iter_rows(named=True):
-                            chart_rows.append({
-                                "Người bán": str(sr["shop_name"] or "Competitor")[:24],
-                                "Giá bán (VND)": float(sr["lowest_price"]),
-                            })
-                        fig = px.bar(
-                            pl.DataFrame(chart_rows).to_pandas(),
-                            x="Người bán",
-                            y="Giá bán (VND)",
-                            color="Người bán",
-                            barmode="group",
-                            title="So sánh giá bán thấp nhất theo Shop / Lowest Verified Price per Seller",
-                            color_discrete_sequence=THEME["chart_palette"],
-                            template=THEME["plotly_template"],
-                        )
-                        fig.update_layout(margin=dict(l=16, r=16, t=40, b=16), height=300, showlegend=False)
-                        fig.update_yaxes(tickformat=",.0f")
-                        st.plotly_chart(fig, width="stretch")
-
-                        pairs_disp = pairs_df.with_columns(
-                            pl.col("freshness_at").map_elements(_fmt_vn_time, return_dtype=pl.Utf8).alias("updated_vn")
-                        ).select(["shop_name", "product_name", "listing_price", "price_gap_vnd", "price_gap_pct", "updated_vn", "product_link"])
+                if not rel_df.is_empty():
+                    with st.expander(f"Resellers & Comparable Competitors ({rel_df.height})", expanded=True):
                         st.dataframe(
-                            pairs_disp.to_pandas(),
+                            rel_df.select(["match_tier", "confidence_score", "seller_tier", "shop_name", "product_name", "listing_price", "price_gap_pct", "matching_reason", "product_link"]).head(30).to_pandas(),
                             width="stretch",
                             hide_index=True,
                             column_config={
-                                "shop_name": st.column_config.TextColumn("Competitor Shop"),
-                                "product_name": st.column_config.TextColumn("Competitor Product", width="large"),
-                                "listing_price": st.column_config.NumberColumn("Competitor Price", format="%,.0f ₫"),
-                                "price_gap_vnd": st.column_config.NumberColumn("Price Gap VND", format="%+,.0f ₫"),
-                                "price_gap_pct": st.column_config.NumberColumn("Price Gap %", format="%+.1f%%"),
-                                "updated_vn": st.column_config.TextColumn("Last Updated"),
+                                "match_tier": st.column_config.TextColumn("Match Tier"),
+                                "confidence_score": st.column_config.NumberColumn("Conf.", format="%.2f"),
+                                "seller_tier": st.column_config.TextColumn("Seller Tier"),
+                                "listing_price": st.column_config.NumberColumn("Price", format="%,.0f ₫"),
+                                "price_gap_pct": st.column_config.NumberColumn("Gap %", format="%+.1f%%"),
                                 "product_link": st.column_config.LinkColumn("URL", display_text="Open"),
                             },
                         )
 
-                    # Discovery + Manual URL Mapping Actions
-                    if PUBLIC_READONLY_MODE:
-                        st.info("Chế độ xem công khai / Public View: Chỉnh sửa mapping và thu thập hàng loạt được khóa để bảo vệ dữ liệu.")
-                    else:
-                        act_l, act_r = st.columns(2)
-                        with act_l:
-                            if st.button("Tìm đối thủ qua API / Discover Competitors"):
-                                target_sub = df_all.filter(pl.col("product_key") == sel_pk)
-                                with st.spinner("Đang tìm đối thủ qua Addlivetag API..."):
-                                    disc_res = discover_competitors_for_unmatched(repo, target_sub, target_shop_id=sid, max_queries=3, per_query_limit=25)
-                                st.success(f"Đã chạy {disc_res['queries_run']} truy vấn, phát hiện {disc_res['new_competitors_discovered']} sản phẩm đối thủ.")
-                                st.rerun()
-
-                        with act_r:
-                            with st.form("manual_comp_url_form"):
-                                comp_url_in = st.text_input("Gán link đối thủ / Map Competitor Product URL", placeholder="https://shopee.vn/...-i.123456.789012")
-                                if st.form_submit_button("Save Competitor Mapping"):
-                                    if not comp_url_in.strip():
-                                        st.error("Vui lòng nhập Shopee Product URL của đối thủ.")
+                if not _is_write_allowed():
+                    st.info("Chế độ xem công khai / Public View: Chỉnh sửa mapping và thu thập hàng loạt được khóa để bảo vệ dữ liệu.")
+                else:
+                    act_l, act_r = st.columns(2)
+                    with act_l:
+                        if st.button("Tìm thêm đối thủ qua API / Discover Competitors"):
+                            target_sub = df_all.filter(pl.col("product_key") == sel_pk)
+                            with st.spinner("Đang tìm đối thủ qua Addlivetag API..."):
+                                disc_res = discover_competitors_for_unmatched(repo, target_sub, target_shop_id=sid, max_queries=3, per_query_limit=25)
+                            st.cache_data.clear()
+                            st.success(f"Đã chạy {disc_res['queries_run']} truy vấn, phát hiện {disc_res['new_competitors_discovered']} sản phẩm đối thủ.")
+                            st.rerun()
+                    with act_r:
+                        with st.form("manual_comp_url_form"):
+                            comp_url_in = st.text_input("Gán link đối thủ / Map Competitor Product URL", placeholder="https://shopee.vn/...-i.123456.789012")
+                            if st.form_submit_button("Save Competitor Mapping"):
+                                if comp_url_in.strip():
+                                    url_df = enrich_urls_via_addlivetag(comp_url_in.strip(), category_name="Pet Health")
+                                    if url_df.is_empty():
+                                        st.error("Không thể lấy dữ liệu từ URL này.")
                                     else:
-                                        with st.spinner("Đang lấy thông tin sản phẩm đối thủ..."):
-                                            url_df = enrich_urls_via_addlivetag(comp_url_in.strip(), category_name="Pet Health")
-                                        if url_df.is_empty():
-                                            st.error("Không thể lấy dữ liệu từ URL này qua Addlivetag API.")
-                                        else:
-                                            cfg_use = repo.get_active_research_config("NEXGARD_FRONTLINE_VN") or ResearchConfig()
-                                            enriched_comp = enrich_product_intelligence(url_df, cfg_use)
-                                            repo.upsert_sellers(enriched_comp)
-                                            repo.upsert_products(enriched_comp)
-                                            repo.upsert_variants(enriched_comp)
-                                            comp_pk = str(enriched_comp.item(0, "product_key"))
-                                            group_key = str(sel_row.get("canonical_product_id") or f"manual_pair:{sel_pk}")
-                                            t_src = df_all.filter(pl.col("product_key") == sel_pk).row(0, named=True)
-                                            maps = [
-                                                {"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": sel_pk, "field_name": "canonical_product_id", "override_value": group_key, "notes": "Manual competitor link"},
-                                                {"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": comp_pk, "field_name": "canonical_product_id", "override_value": group_key, "notes": f"Mapped to {sel_pk}"},
-                                            ]
-                                            if t_src.get("pack_size_value") is None:
-                                                maps.append({"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": sel_pk, "field_name": "pack_size_value", "override_value": "1"})
-                                            if not t_src.get("target_animal"):
-                                                maps.append({"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": sel_pk, "field_name": "target_animal", "override_value": "Dog"})
-                                            repo.apply_manual_mappings(maps)
-                                            st.success("Đã lưu đối chiếu đối thủ vào DuckDB.")
-                                            st.rerun()
-
-                    if not cand_df.is_empty():
-                        with st.expander(f"Sản phẩm tương tự chưa xác nhận / Alternative Candidates ({cand_df.height})", expanded=False):
-                            st.dataframe(
-                                cand_df.select(["target_product_name", "candidate_shop_name", "candidate_product_name", "candidate_price", "title_similarity"]).head(30).to_pandas(),
-                                width="stretch",
-                                hide_index=True,
-                                column_config={
-                                    "target_product_name": st.column_config.TextColumn("Our Product"),
-                                    "candidate_shop_name": st.column_config.TextColumn("Candidate Shop"),
-                                    "candidate_product_name": st.column_config.TextColumn("Candidate Product"),
-                                    "candidate_price": st.column_config.NumberColumn("Price", format="%,.0f ₫"),
-                                    "title_similarity": st.column_config.NumberColumn("Similarity", format="%.2f"),
-                                },
-                            )
+                                        cfg_u = repo.get_active_research_config("BOEHRINGER_VN") or ResearchConfig()
+                                        enr_c = enrich_product_intelligence(url_df, cfg_u)
+                                        repo.run_write_with_retry(lambda: (repo.upsert_sellers(enr_c), repo.upsert_products(enr_c), repo.upsert_variants(enr_c)))
+                                        comp_pk = str(enr_c.item(0, "product_key"))
+                                        group_key = str(sel_row.get("canonical_product_id") or f"manual_pair:{sel_pk}")
+                                        repo.apply_manual_mappings([
+                                            {"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": sel_pk, "field_name": "canonical_product_id", "override_value": group_key, "notes": "Manual pair"},
+                                            {"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": comp_pk, "field_name": "canonical_product_id", "override_value": group_key, "notes": f"Mapped to {sel_pk}"},
+                                        ])
+                                        st.cache_data.clear()
+                                        st.success("Đã lưu mapping vào cơ sở dữ liệu.")
+                                        st.rerun()
 
         # ==============================================================
-        # 3. PRICE TRACKING (CONNECTED + CLEAN CHART + HONEST LABELS)
+        # 3. PRICE TRACKING (SMART RELEVANT COMPETITORS + MULTI-SELECT)
         # ==============================================================
         elif workspace == "Price Tracking":
-            tracked = get_tracked_history_products(repo)
+            tracked = _load_cached_tracked(db_key)
             if tracked.is_empty():
                 st.info("Chưa có dữ liệu lịch sử giá / Price history unavailable.")
             else:
-                prod_meta = df_all.select(["product_key", "product_name", "shop_name", "listing_price", "freshness_at"]).unique(subset=["product_key"])
+                prod_meta = df_all.select(["product_key", "product_name", "brand", "shop_name", "seller_type", "pack_size_value", "pack_size_unit", "listing_price", "freshness_at"]).unique(subset=["product_key"])
                 tracked_enriched = tracked.join(prod_meta.drop("product_name"), on="product_key", how="left")
+
                 opts: dict[str, str] = {}
                 ctx_pk = st.session_state.get("ctx_product_key")
                 if ctx_pk and ctx_pk not in tracked_enriched["product_key"].to_list():
@@ -695,43 +661,76 @@ def main() -> None:
                         opts[f"{cr['product_name'][:60]} — {cr.get('shop_name') or 'Shop'} (0 ngày)"] = ctx_pk
                 for r in tracked_enriched.iter_rows(named=True):
                     opts[f"{r['product_name'][:60]} — {r.get('shop_name') or 'Shop'} ({r['pts']} ngày)"] = r["product_key"]
+
                 opt_keys = list(opts.keys())
                 def_p_idx = next((i for i, lbl in enumerate(opt_keys) if opts[lbl] == ctx_pk), 0)
 
-                c_p, c_comp = st.columns(2)
-                sel_lbl = c_p.selectbox("Sản phẩm / Product", opt_keys, index=def_p_idx)
+                c_p, c_flt = st.columns([2.5, 1.5])
+                sel_lbl = c_p.selectbox("Target Product", opt_keys, index=def_p_idx)
                 sel_pk = opts[sel_lbl]
                 st.session_state["ctx_product_key"] = sel_pk
 
-                comp_opts = {"(Không so sánh / None)": None}
-                for r in tracked_enriched.filter(pl.col("product_key") != sel_pk).head(50).iter_rows(named=True):
-                    comp_opts[f"{r['product_name'][:50]} — {r.get('shop_name') or 'Shop'}"] = r["product_key"]
-                comp_keys = list(comp_opts.keys())
-                ctx_ck = st.session_state.get("ctx_competitor_key")
-                def_c_idx = next((i for i, lbl in enumerate(comp_keys) if comp_opts[lbl] == ctx_ck), 0)
-                sel_comp_lbl = c_comp.selectbox("Đối thủ so sánh / Competitor", comp_keys, index=def_c_idx)
-                comp_pk = comp_opts[sel_comp_lbl]
+                # Reset competitor selection when target product changes
+                if st.session_state.get("pt_last_target") != sel_pk:
+                    st.session_state["pt_last_target"] = sel_pk
+                    st.session_state["pt_comp_multi"] = st.session_state.pop("ctx_competitor_keys", [])
+
+                match_filter_mode = c_flt.selectbox(
+                    "Competitor Filter",
+                    ["Exact & Comparable Only", "Include Category Related", "Search All Market"],
+                )
+
+                if match_filter_mode == "Search All Market":
+                    mkt_q = st.text_input("Tìm sản phẩm toàn thị trường / Market Search", placeholder="Nhập tên sản phẩm...")
+                    cand_pool = prod_meta.filter(pl.col("product_key") != sel_pk)
+                    if mkt_q.strip():
+                        cand_pool = cand_pool.filter(pl.col("product_name").str.to_lowercase().str.contains(re.escape(mkt_q.strip().lower())))
+                    comp_opts = {
+                        f"[{r.get('brand') or '—'}] {r['product_name'][:45]} — {r.get('shop_name') or 'Shop'} ({_fmt_vnd(r.get('listing_price'))})": r["product_key"]
+                        for r in cand_pool.head(40).iter_rows(named=True)
+                    }
+                else:
+                    rel_df = get_relevant_competitors_for_product(
+                        df_all, sel_pk, include_category_related=(match_filter_mode == "Include Category Related")
+                    )
+                    comp_opts = {}
+                    for r in rel_df.iter_rows(named=True):
+                        pk_sz = _fmt_pack(r.get("pack_size_value"), r.get("pack_size_unit"))
+                        lbl = f"[{r['match_tier']} | {r['seller_tier']}] {r['shop_name']} — {r['product_name'][:40]} ({pk_sz} • {_fmt_vnd(r['listing_price'])})"
+                        comp_opts[lbl] = r["product_key"]
+
+                valid_comp_labels = list(comp_opts.keys())
+                # Keep only valid pre-selected keys
+                default_comp_lbls = [
+                    lbl for lbl, pk in comp_opts.items()
+                    if pk in (st.session_state.get("pt_comp_multi") or [])
+                ][:3]
+                if not comp_opts:
+                    st.info("Không có đối thủ Exact Match / Comparable trong danh mục cho sản phẩm này (đã tự động ẩn các sản phẩm không liên quan như pate, thức ăn mèo, cát mèo).")
+                sel_comp_lbls = st.multiselect(
+                    "Compare Competitors / Distributors (Multi-select)",
+                    valid_comp_labels,
+                    default=default_comp_lbls,
+                )
+                sel_comp_pks = [comp_opts[l] for l in sel_comp_lbls]
+                st.session_state["pt_comp_multi"] = sel_comp_pks
 
                 ph_df = get_product_price_history(repo, sel_pk)
                 if ph_df.is_empty():
-                    st.info("Sản phẩm này chưa có dữ liệu lịch sử giá trong DuckDB.")
+                    st.info("Sản phẩm này chưa có dữ liệu lịch sử giá đa ngày trong cơ sở dữ liệu.")
                 else:
-                    min_d = ph_df["obs_date"].min()
-                    max_d = ph_df["obs_date"].max()
-                    d_range = st.date_input("Khoảng thời gian / Date Range", value=(min_d, max_d), min_value=min_d, max_value=max_d)
+                    min_d, max_d = ph_df["obs_date"].min(), ph_df["obs_date"].max()
+                    d_range = st.date_input("Date Range", value=(min_d, max_d), min_value=min_d, max_value=max_d)
                     if isinstance(d_range, tuple) and len(d_range) == 2:
                         ph_df = ph_df.filter((pl.col("obs_date") >= d_range[0]) & (pl.col("obs_date") <= d_range[1]))
 
-                    if ph_df.is_empty():
-                        st.info("Không có dữ liệu trong khoảng thời gian đã chọn.")
-                    else:
+                    if not ph_df.is_empty():
                         ph_sorted = ph_df.sort("obs_date")
                         cur_row = prod_meta.filter(pl.col("product_key") == sel_pk)
                         obs_time_vn = _fmt_vn_time(cur_row.item(0, "freshness_at")) if not cur_row.is_empty() else "—"
                         latest_p = float(ph_sorted.item(-1, "price"))
                         first_p = float(ph_sorted.item(0, "price"))
-                        low_p = float(ph_sorted["price"].min())
-                        high_p = float(ph_sorted["price"].max())
+                        low_p, high_p = float(ph_sorted["price"].min()), float(ph_sorted["price"].max())
                         chg_pct = ((latest_p - first_p) / first_p * 100.0) if first_p > 0 else 0.0
 
                         render_kpi_row([
@@ -740,56 +739,104 @@ def main() -> None:
                             ("Highest Price", _fmt_vnd(high_p)),
                             ("Price Change", f"{chg_pct:+.1f}%"),
                         ])
+                        st.caption("Lưu ý: Giá hiển thị là Reference / Observed Listing Price từ API, không giả định là giá checkout cuối cùng sau voucher.")
 
                         chart_df = ph_sorted.select(["obs_date", "price", "original_price"]).rename({
-                            "price": "Giá bán tham chiếu (VND)",
-                            "original_price": "Giá gốc (VND)",
+                            "price": "Target Reference Price (VND)",
+                            "original_price": "Target Original Price (VND)",
                         })
-                        y_cols = ["Giá bán tham chiếu (VND)", "Giá gốc (VND)"]
-                        if comp_pk:
-                            c_ph = get_product_price_history(repo, comp_pk)
+                        y_cols = ["Target Reference Price (VND)", "Target Original Price (VND)"]
+                        comp_summary_rows = []
+                        for c_pk in sel_comp_pks:
+                            c_meta = prod_meta.filter(pl.col("product_key") == c_pk)
+                            c_name = f"{c_meta.item(0, 'shop_name')} ({c_meta.item(0, 'product_name')[:22]})" if not c_meta.is_empty() else c_pk
+                            c_ph = get_product_price_history(repo, c_pk)
                             if not c_ph.is_empty():
-                                c_ph = c_ph.select(["obs_date", "price"]).rename({"price": "Giá đối thủ (VND)"})
-                                chart_df = chart_df.join(c_ph, on="obs_date", how="left")
-                                y_cols.append("Giá đối thủ (VND)")
-                            else:
-                                st.info("Đối thủ được chọn chưa có lịch sử giá.")
+                                c_ph_r = c_ph.select(["obs_date", "price"]).rename({"price": c_name})
+                                chart_df = chart_df.join(c_ph_r, on="obs_date", how="left")
+                                y_cols.append(c_name)
+                            if not c_meta.is_empty():
+                                cp = float(c_meta.item(0, "listing_price") or 0.0)
+                                gap_p = round((latest_p - cp) / cp * 100.0, 2) if cp > 0 else None
+                                comp_summary_rows.append({
+                                    "Seller": c_meta.item(0, "shop_name"),
+                                    "Product": c_meta.item(0, "product_name"),
+                                    "Observed Price": cp,
+                                    "Price Gap %": gap_p,
+                                    "Last Updated": _fmt_vn_time(c_meta.item(0, "freshness_at")),
+                                })
 
-                        render_line(chart_df, "obs_date", y_cols, "Lịch sử biến động giá / Price History", x_label="Ngày", y_label="Giá (VND)")
+                        render_line(chart_df, "obs_date", y_cols, "Multi-Product Price History", x_label="Ngày", y_label="Giá (VND)")
 
-                        sel_item_id = sel_pk.split(":")[-1]
-                        bau_cmp = repo.query_df(
-                            "SELECT CASE WHEN campaign_id IS NULL THEN 'BAU' ELSE 'CAMPAIGN' END AS mode, "
-                            "COUNT(*) AS pts, ROUND(AVG(listing_price), 0) AS avg_price "
-                            "FROM intraday_price_observation WHERE product_id = ? GROUP BY mode",
-                            [sel_item_id],
+                        if comp_summary_rows:
+                            st.subheader("Distributor & Competitor Price Comparison")
+                            st.dataframe(
+                                pl.DataFrame(comp_summary_rows).to_pandas(),
+                                width="stretch",
+                                hide_index=True,
+                                column_config={
+                                    "Observed Price": st.column_config.NumberColumn("Observed Price", format="%,.0f ₫"),
+                                    "Price Gap %": st.column_config.NumberColumn("Price Gap %", format="%+.1f%%"),
+                                },
+                            )
+
+                        st.download_button(
+                            "Export Price Tracking (.xlsx)",
+                            data=df_to_excel_bytes(chart_df, "PriceTracking"),
+                            file_name="price_tracking_export.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         )
-                        if not bau_cmp.is_empty() and bau_cmp.height >= 2:
-                            st.subheader("BAU vs Campaign")
-                            st.dataframe(bau_cmp.to_pandas(), width="stretch", hide_index=True)
 
         # ==============================================================
-        # 4. SETTINGS (DATA, EXCEL, SCHEDULE, CAMPAIGN, DIAGNOSTICS)
+        # 4. SETTINGS (CONNECTIONS, AUTOMATION, MASTER, HISTORY)
         # ==============================================================
         elif workspace == "Settings":
-            t_pm, t_ex, t_sch, t_camp, t_api = st.tabs([
+            t_conn, t_pm, t_ex, t_sch, t_camp = st.tabs([
+                "Connections & Admin",
                 "Product Master & Brand",
                 "Excel Import / Export",
                 "Refresh Schedule",
                 "Campaign Calendar",
-                "API & Diagnostics",
             ])
+
+            with t_conn:
+                st.write(f"Database Backend: **{'MotherDuck Cloud' if str(DB_PATH).startswith('md:') else 'Local DuckDB'}**")
+                st.write(f"Addlivetag API Key Configured: **{'Yes' if bool(ADDLIVETAG_API_KEY) else 'No'}**")
+                st.write(f"Access Mode: **{'Public Read-Only' if not _is_write_allowed() else 'Admin / Read-Write'}**")
+                if PUBLIC_READONLY_MODE and ADMIN_PASSWORD:
+                    if not st.session_state.get("admin_unlocked"):
+                        with st.form("admin_unlock_form"):
+                            pin_in = st.text_input("Admin Password / PIN", type="password")
+                            if st.form_submit_button("Unlock Admin Writes"):
+                                if pin_in == ADMIN_PASSWORD:
+                                    st.session_state["admin_unlocked"] = True
+                                    st.success("Admin mode unlocked for this session.")
+                                    st.rerun()
+                                else:
+                                    st.error("Invalid Admin Password.")
+                    else:
+                        if st.button("Lock Admin Mode"):
+                            st.session_state["admin_unlocked"] = False
+                            st.rerun()
+
+                if _is_write_allowed() and st.button("Sync Official Shopee Category Master"):
+                    cats_df, cat_rep = fetch_official_shopee_categories()
+                    up = repo.upsert_official_categories(cats_df)
+                    repo.reconcile_official_vs_addlivetag()
+                    st.success(f"Synced {up:,} official categories (depth {cat_rep['max_depth']}).")
+
+                with st.expander("Run History & Integrity", expanded=False):
+                    st.dataframe(get_run_history(repo, limit=15).to_pandas(), width="stretch", hide_index=True)
+                    st.json(get_integrity_reconciliation(repo))
 
             with t_pm:
                 q = st.text_input("Tìm tên sản phẩm / Search product name")
                 view = df_scope.filter(pl.col("product_name").str.to_lowercase().str.contains(q.lower())) if q else df_scope
                 st.dataframe(
-                    view.with_columns(
-                        pl.col("freshness_at").map_elements(_fmt_vn_time, return_dtype=pl.Utf8).alias("updated_vn")
-                    ).select([
-                        "image_url", "product_name", "brand", "shop_name", "listing_price",
-                        "pack_size_value", "pack_size_unit", "updated_vn", "product_link",
-                    ]).head(300).to_pandas(),
+                    view.with_columns(pl.col("freshness_at").map_elements(_fmt_vn_time, return_dtype=pl.Utf8).alias("updated_vn"))
+                    .select(["image_url", "product_name", "brand", "shop_name", "listing_price", "pack_size_value", "pack_size_unit", "updated_vn", "product_link"])
+                    .head(300)
+                    .to_pandas(),
                     width="stretch",
                     hide_index=True,
                     column_config={
@@ -799,35 +846,34 @@ def main() -> None:
                         "product_link": st.column_config.LinkColumn("URL", display_text="Open"),
                     },
                 )
-                st.subheader("Brand Summary")
                 render_bar(get_brand_landscape(df_scope.filter(pl.col("brand") != "Unclassified")).head(12), "brand", "listings", "median_price", "Top Brands")
 
             with t_ex:
-                if PUBLIC_READONLY_MODE:
+                if not _is_write_allowed():
                     st.info("Public View: Import Excel bị khóa; bạn vẫn có thể xem và tải báo cáo.")
                 else:
                     b1, b2 = st.columns(2)
                     if b1.button("Import Manual Edits from Excel"):
+                        st.cache_data.clear()
                         st.success(f"Imported: {import_workbook_to_db(repo, EXCEL_PATH)}")
                     if b2.button("Export Master Workbook to Excel"):
                         st.success(f"Exported to {export_workbook_from_db(repo, EXCEL_PATH, import_existing_first=True)}")
 
             with t_sch:
-                if PUBLIC_READONLY_MODE:
-                    st.info("Public View: Chạy refresh thủ công bị khóa; lịch tự động chạy qua GitHub Actions / Admin.")
+                if not _is_write_allowed():
+                    st.info("Public View: Chạy refresh thủ công bị khóa.")
                 elif st.button("Run Daily Price Refresh Now", type="primary"):
                     r_auto = run_autonomous_mode("daily_price_refresh", request_budget=2, max_items=100, repo=repo)
+                    st.cache_data.clear()
                     st.success(f"Completed: {r_auto['items_processed']} items refreshed in {r_auto['runtime_seconds']}s.")
                 sched_df = get_schedule_job_states(repo)
                 if not sched_df.is_empty():
                     st.dataframe(sched_df.to_pandas(), width="stretch", hide_index=True)
-                else:
-                    st.info("No scheduled runs logged yet.")
 
             with t_camp:
                 ctx = get_active_campaign_context(repo)
                 st.write(f"Operating Mode: **{ctx['operating_mode']}** (Asia/Ho_Chi_Minh)")
-                if not PUBLIC_READONLY_MODE:
+                if _is_write_allowed():
                     with st.form("camp_settings_form"):
                         c1, c2, c3 = st.columns(3)
                         c_id = c1.text_input("Campaign ID", value="camp_1212")
@@ -845,23 +891,6 @@ def main() -> None:
                 camp_df = get_campaign_calendar(repo)
                 if not camp_df.is_empty():
                     st.dataframe(camp_df.to_pandas(), width="stretch", hide_index=True)
-
-            with t_api:
-                st.write(f"Addlivetag API Key Configured: **{'Yes' if bool(ADDLIVETAG_API_KEY) else 'No'}**")
-                if not PUBLIC_READONLY_MODE and st.button("Sync Official Shopee Category Master"):
-                    cats_df, cat_rep = fetch_official_shopee_categories()
-                    up = repo.upsert_official_categories(cats_df)
-                    repo.reconcile_official_vs_addlivetag()
-                    st.success(f"Synced {up:,} official categories (depth {cat_rep['max_depth']}).")
-                f_df = get_freshness_summary(repo)
-                if not f_df.is_empty():
-                    st.dataframe(f_df.to_pandas(), width="stretch", hide_index=True)
-                ex_df = get_exceptions(repo, limit=100)
-                if not ex_df.is_empty():
-                    st.dataframe(ex_df.group_by(["rule_code", "severity", "status"]).len().sort("len", descending=True).to_pandas(), width="stretch", hide_index=True)
-                with st.expander("Run History & Integrity", expanded=False):
-                    st.dataframe(get_run_history(repo, limit=15).to_pandas(), width="stretch", hide_index=True)
-                    st.json(get_integrity_reconciliation(repo))
 
 
 if __name__ == "__main__":

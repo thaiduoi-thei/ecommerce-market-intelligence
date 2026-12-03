@@ -113,3 +113,40 @@ def test_shop_benchmark_profile_persistence(tmp_path: Path):
         assert profs[0]["target_shop_id"] == "39373808"
         res = resolve_shop_identity(repo, "39373808", allow_live_probe=False)
         assert res["resolved"] is True
+
+
+def test_relevant_competitors_excludes_unrelated_products():
+    from src.intelligence.shop_benchmark import classify_seller_tier, get_relevant_competitors_for_product
+
+    df = pl.DataFrame([
+        {
+            "product_key": "t:1", "shop_id": "T1", "shop_name": "NexGard Official", "seller_type": "official_or_brand_store",
+            "product_name": "Heartgard Plus cho chó 11.5-22.5kg 6 viên", "brand": "Heartgard", "product_type": "Chewable Tablet",
+            "category_name": "Pet Health", "target_animal": "Dog", "weight_range": "11.5-22.5kg",
+            "comparable_group": "Parasite | Chewable | 6viên | 11.5-22.5kg", "canonical_product_id": "canon:hg:6vien:11_5_22_5",
+            "pack_size_value": 6.0, "pack_size_unit": "viên", "unit_price_vnd": 93000.0, "listing_price": 558000.0,
+            "relevance_status": "relevant", "listing_category": "MULTI_PACK", "freshness_at": "2026-12-03", "product_link": "",
+        },
+        {
+            "product_key": "c:exact", "shop_id": "C1", "shop_name": "Boss Yêu Pet", "seller_type": "marketplace_seller",
+            "product_name": "Heartgard Plus cho chó 11.5-22.5kg 6 viên", "brand": "Heartgard", "product_type": "Chewable Tablet",
+            "category_name": "Pet Health", "target_animal": "Dog", "weight_range": "11.5-22.5kg",
+            "comparable_group": "Parasite | Chewable | 6viên | 11.5-22.5kg", "canonical_product_id": "canon:hg:6vien:11_5_22_5",
+            "pack_size_value": 6.0, "pack_size_unit": "viên", "unit_price_vnd": 83700.0, "listing_price": 502200.0,
+            "relevance_status": "relevant", "listing_category": "MULTI_PACK", "freshness_at": "2026-12-03", "product_link": "",
+        },
+        {
+            "product_key": "c:pate", "shop_id": "C2", "shop_name": "Pet Hub", "seller_type": "marketplace_seller",
+            "product_name": "Pate MR VET cho mèo 400g", "brand": "MR VET", "product_type": "Cat Food",
+            "category_name": "Pet Health", "target_animal": "Cat", "weight_range": None,
+            "comparable_group": "Cat Food | 400g", "canonical_product_id": None,
+            "pack_size_value": 400.0, "pack_size_unit": "g", "unit_price_vnd": 71.0, "listing_price": 28410.0,
+            "relevance_status": "relevant", "listing_category": "COMMERCIAL_SINGLE", "freshness_at": "2026-12-03", "product_link": "",
+        },
+    ])
+    rel = get_relevant_competitors_for_product(df, "t:1", include_category_related=False)
+    assert rel.height == 1
+    assert rel.item(0, "product_key") == "c:exact"
+    assert rel.item(0, "match_tier") == "EXACT_MATCH"
+    assert classify_seller_tier("official_or_brand_store", "NexGard Official") == "OFFICIAL"
+    assert classify_seller_tier("marketplace_seller", "Boss Yêu Pet") == "UNVERIFIED_RESELLER"

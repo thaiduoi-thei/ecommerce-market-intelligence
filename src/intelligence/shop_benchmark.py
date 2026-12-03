@@ -377,9 +377,12 @@ def compute_shop_benchmarks(
                     unmatched_reason = "NO_OBSERVED_COMPETITOR"
                     evidence = f"No exact competitor match for {t_brand} | {t_group}"
 
-                # Generate top fuzzy candidates for manual review
+                # Generate top fuzzy candidates for manual review (pre-filtered by brand or product_type for speed)
                 best_cands = []
-                for c in comp_pool.iter_rows(named=True):
+                cand_pool = comp_pool.filter(
+                    (pl.col("brand") == t_brand) | (pl.col("product_type") == t_ptype)
+                ) if (t_brand != "Unclassified" or t_ptype) else comp_pool
+                for c in cand_pool.iter_rows(named=True):
                     sim = _token_jaccard(str(t["product_name"]), str(c["product_name"]))
                     if sim >= 0.45:
                         best_cands.append((sim, c))
@@ -626,3 +629,262 @@ def get_competitor_pairs_for_product(
         "product_key", "shop_name", "product_name", "listing_price",
         "price_gap_vnd", "price_gap_pct", "price_index", "freshness_at", "product_link",
     ]).sort("listing_price")
+
+
+def classify_seller_tier(seller_type: str | None, shop_name: str | None, is_verified_dist: bool = False) -> str:
+    """Classify seller into OFFICIAL, VERIFIED_DISTRIBUTOR, UNVERIFIED_RESELLER, or UNKNOWN_SELLER."""
+    if is_verified_dist:
+        return "VERIFIED_DISTRIBUTOR"
+    st_low = (seller_type or "").lower()
+    sn_low = (shop_name or "").lower()
+    if st_low == "official_or_brand_store" or any(k in sn_low for k in ("official", "mall", "flagship", "chính hãng")):
+        return "OFFICIAL"
+    if sn_low:
+        return "UNVERIFIED_RESELLER"
+    return "UNKNOWN_SELLER"
+
+
+def get_relevant_competitors_for_product(
+    master_df: pl.DataFrame,
+    target_product_key: str,
+    include_category_related: bool = False,
+) -> pl.DataFrame:
+    """
+    Smart competitor matching for Price Tracking & Benchmarking.
+    Classifies candidates into EXACT_MATCH, COMPARABLE_PRODUCT, CATEGORY_RELATED, or UNRELATED.
+    Excludes UNRELATED items (e.g., pate, cat food, cat litter) from default results.
+    """
+    cols = [
+        "product_key", "shop_id", "shop_name", "seller_tier", "brand", "product_type",
+        "product_name", "target_animal", "weight_range", "pack_size_value", "pack_size_unit",
+        "listing_price", "unit_price_vnd", "price_gap_pct", "match_tier", "confidence_score",
+        "matching_reason", "freshness_at", "product_link",
+    ]
+    if master_df.is_empty():
+        return pl.DataFrame(schema={c: pl.Utf8 for c in cols})
+
+    t_rows = master_df.filter(pl.col("product_key") == target_product_key)
+    if t_rows.is_empty():
+        return pl.DataFrame(schema={c: pl.Utf8 for c in cols})
+    t = t_rows.row(0, named=True)
+    t_sid = str(t.get("shop_id") or "")
+    t_brand = str(t.get("brand") or "Unclassified")
+    t_ptype = str(t.get("product_type") or "")
+    t_cat = str(t.get("category_name") or "")
+    t_animal = str(t.get("target_animal") or "")
+    t_weight = str(t.get("weight_range") or "")
+    t_group = str(t.get("comparable_group") or "")
+    t_canon = str(t.get("canonical_product_id") or "")
+    t_pack_v = t.get("pack_size_value")
+    t_pack_u = str(t.get("pack_size_unit") or "")
+    t_lcat = str(t.get("listing_category") or "COMMERCIAL_SINGLE")
+    t_price = float(t.get("listing_price") or 0.0)
+    t_name = str(t.get("product_name") or "")
+
+    pool = master_df.filter(
+        (pl.col("product_key") != target_product_key)
+        & (pl.col("listing_price") > 0)
+        & (pl.col("relevance_status").fill_null("relevant") == "relevant")
+    )
+    if "listing_category" in pool.columns:
+        pool = pool.filter(pl.col("listing_category").fill_null("COMMERCIAL_SINGLE") != "GWP_NON_SALE")
+
+    # Pre-filter pool to same brand or same product_type/category to avoid scanning unrelated items
+    if t_brand != "Unclassified":
+        pool = pool.filter(
+            (pl.col("brand") == t_brand)
+            | ((pl.col("product_type") == t_ptype) & (pl.col("product_type") != ""))
+            | ((pl.col("category_name") == t_cat) & (pl.col("category_name") != ""))
+        )
+
+    out_rows: list[dict[str, Any]] = []
+    for c in pool.iter_rows(named=True):
+        c_brand = str(c.get("brand") or "Unclassified")
+        c_ptype = str(c.get("product_type") or "")
+        c_animal = str(c.get("target_animal") or "")
+        c_weight = str(c.get("weight_range") or "")
+        c_group = str(c.get("comparable_group") or "")
+        c_canon = str(c.get("canonical_product_id") or "")
+        c_pack_v = c.get("pack_size_value")
+        c_pack_u = str(c.get("pack_size_unit") or "")
+        c_lcat = str(c.get("listing_category") or "COMMERCIAL_SINGLE")
+        c_price = float(c.get("listing_price") or 0.0)
+        c_name = str(c.get("product_name") or "")
+
+        # Exclude opposite species when both are known
+        if t_animal and c_animal and t_animal != c_animal and " &" not in t_animal and " &" not in c_animal:
+            continue
+
+        sim = _token_jaccard(t_name, c_name)
+        tier = "UNRELATED"
+        conf = 0.0
+        reason = ""
+
+        is_exact_id = (t_canon and c_canon and t_canon == c_canon) or (
+            t_brand != "Unclassified" and t_brand == c_brand and t_group and t_group == c_group
+        )
+        if (
+            is_exact_id
+            and t_brand != "Unclassified"
+            and t_pack_v is not None
+            and c_pack_v is not None
+            and t_pack_v == c_pack_v
+            and t_pack_u == c_pack_u
+            and (not t_animal or not c_animal or t_animal == c_animal)
+            and (not t_weight or not c_weight or t_weight == c_weight)
+            and t_lcat == c_lcat
+        ):
+            tier = "EXACT_MATCH"
+            conf = 0.96
+            reason = f"Exact {t_brand} | {c_pack_v:g}{c_pack_u}" + (f" | {t_weight}" if t_weight else "")
+        elif t_brand != "Unclassified" and c_brand == t_brand and sim >= 0.35:
+            tier = "COMPARABLE_PRODUCT"
+            conf = round(min(0.85, 0.55 + sim * 0.4), 2)
+            reason = f"Same brand {t_brand} (title sim {sim:.2f})"
+        elif include_category_related and t_ptype and c_ptype == t_ptype and sim >= 0.25:
+            tier = "CATEGORY_RELATED"
+            conf = round(min(0.64, 0.35 + sim * 0.4), 2)
+            reason = f"Same type {t_ptype} (alternative brand {c_brand})"
+        else:
+            continue
+
+        gap_pct = round((t_price - c_price) / c_price * 100.0, 2) if (t_price > 0 and c_price > 0) else None
+        out_rows.append({
+            "product_key": c["product_key"],
+            "shop_id": str(c.get("shop_id") or ""),
+            "shop_name": str(c.get("shop_name") or c.get("shop_id") or ""),
+            "seller_tier": classify_seller_tier(c.get("seller_type"), c.get("shop_name")),
+            "brand": c_brand,
+            "product_type": c_ptype,
+            "product_name": c_name,
+            "target_animal": c_animal,
+            "weight_range": c_weight,
+            "pack_size_value": c_pack_v,
+            "pack_size_unit": c_pack_u,
+            "listing_price": c_price,
+            "unit_price_vnd": c.get("unit_price_vnd"),
+            "price_gap_pct": gap_pct,
+            "match_tier": tier,
+            "confidence_score": conf,
+            "matching_reason": reason,
+            "freshness_at": str(c.get("freshness_at") or ""),
+            "product_link": str(c.get("product_link") or ""),
+        })
+
+    if not out_rows:
+        return pl.DataFrame()
+    return pl.DataFrame(out_rows).sort(["confidence_score", "listing_price"], descending=[True, False])
+
+
+def discover_shop_products(
+    repo: MarketRepository,
+    raw_shop_input: str,
+    keywords: list[str] | None = None,
+    max_items: int = 40,
+) -> dict[str, Any]:
+    """
+    Resolve Shop ID/URL/Username and attempt bounded discovery via Addlivetag search/market.php.
+    Explicitly reports Addlivetag's keyword-index limitation when a shop's listings cannot be pulled directly.
+    """
+    resolved = resolve_shop_identity(repo, raw_shop_input, allow_live_probe=True)
+    sid = str(resolved.get("shop_id") or parse_shop_input(raw_shop_input).get("value") or "")
+    existing_cnt = int(repo.query_df("SELECT COUNT(*) FROM product_master WHERE shop_id = ?", [sid]).item(0, 0)) if sid else 0
+
+    if not ADDLIVETAG_API_KEY:
+        return {
+            "shop_resolved": bool(resolved.get("resolved")),
+            "shop_id": sid,
+            "shop_name": resolved.get("shop_name") or sid,
+            "listings_collected": 0,
+            "verified_shop_listings": existing_cnt,
+            "coverage_limitation": "ADDLIVETAG_API_KEY not configured.",
+            "errors": [],
+        }
+
+    search_kws = [k.strip() for k in (keywords or []) if k.strip()]
+    if not search_kws:
+        # Use active research profile keywords or shop name tokens
+        cfg = repo.get_active_research_config("NEXGARD_FRONTLINE_VN") or repo.get_active_research_config()
+        if cfg and cfg.seed_keywords:
+            search_kws = cfg.seed_keywords[:3]
+        elif resolved.get("shop_name") and resolved["shop_name"] != sid:
+            search_kws = [resolved["shop_name"]]
+        else:
+            search_kws = ["NexGard", "Frontline", "Heartgard"]
+
+    collector = AddlivetagShopeeCollector()
+    collected_items: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    for idx, kw in enumerate(search_kws[:4]):
+        try:
+            payload, _ = collector._request_json(
+                "GET",
+                "search/market.php",
+                run_id="shop_discovery",
+                tag=f"sdisc_{idx}",
+                params={"q": kw, "limit": min(max_items, 40), "offset": 0},
+                use_cache=True,
+            )
+            for p in payload.get("products") or []:
+                psid = str(p.get("shopId") or "")
+                piid = str(p.get("itemId") or "")
+                if not psid or not piid:
+                    continue
+                key = f"shopee_vn:{psid}:{piid}"
+                collected_items[key] = {
+                    "platform": "shopee_vn",
+                    "shop_id": psid,
+                    "item_id": piid,
+                    "variant_id": "DEFAULT",
+                    "product_name": str(p.get("productName") or ""),
+                    "shop_name": str(p.get("shopName") or ""),
+                    "cat_id": str(p.get("catId") or ""),
+                    "category_name": "",
+                    "listing_price": float(p.get("price") or 0.0),
+                    "original_price": None,
+                    "price_min": float(p.get("priceMin") or p.get("price") or 0.0),
+                    "price_max": float(p.get("priceMax") or p.get("price") or 0.0),
+                    "price_cv": float(p.get("priceCv") or 0.0),
+                    "days_tracked": int(p.get("daysTracked") or 0),
+                    "product_link": str(p.get("productLink") or ""),
+                    "image_url": str(p.get("imageUrl") or ""),
+                    "rating": float(p["rating"]) if p.get("rating") is not None else None,
+                    "data_source": "shop_discovery_api",
+                    "freshness_at": "2026-12-03",
+                }
+        except Exception as exc:
+            errors.append(f"Keyword '{kw}': {exc}")
+
+    upserted = 0
+    shop_hits = 0
+    if collected_items:
+        new_df = pl.DataFrame(list(collected_items.values()))
+        shop_hits = new_df.filter(pl.col("shop_id") == sid).height if sid else 0
+        cfg_use = repo.get_active_research_config("NEXGARD_FRONTLINE_VN") or repo.get_active_research_config() or ResearchConfig()
+        enriched = enrich_product_intelligence(new_df, cfg_use)
+
+        def _write_shop_disc() -> int:
+            repo.upsert_sellers(enriched)
+            cnt = repo.upsert_products(enriched)
+            repo.upsert_variants(enriched)
+            return cnt
+
+        upserted = repo.run_write_with_retry(_write_shop_disc)
+
+    after_cnt = int(repo.query_df("SELECT COUNT(*) FROM product_master WHERE shop_id = ?", [sid]).item(0, 0)) if sid else 0
+    limitation = ""
+    if after_cnt == 0:
+        limitation = (
+            f"Addlivetag search/market.php không hỗ trợ lọc trực tiếp theo shop_id={sid} và chưa trả về sản phẩm của Shop này qua từ khóa {', '.join(search_kws[:3])}. "
+            "Sử dụng fallback: nhập Product URL của Shop hoặc Excel catalog (trong chế độ Admin/Local)."
+        )
+    return {
+        "shop_resolved": bool(resolved.get("resolved")),
+        "shop_id": sid,
+        "shop_name": resolved.get("shop_name") or sid,
+        "listings_collected": upserted,
+        "shop_hits_in_batch": shop_hits,
+        "verified_shop_listings": after_cnt,
+        "coverage_limitation": limitation,
+        "errors": errors,
+    }
