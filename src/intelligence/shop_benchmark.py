@@ -737,14 +737,20 @@ def get_relevant_competitors_for_product(
             tier = "EXACT_MATCH"
             conf = 0.96
             reason = f"Exact {t_brand} | {c_pack_v:g}{c_pack_u}" + (f" | {t_weight}" if t_weight else "")
-        elif t_brand != "Unclassified" and c_brand == t_brand and sim >= 0.35:
-            tier = "COMPARABLE_PRODUCT"
+        elif t_brand != "Unclassified" and c_brand == t_brand and sim >= 0.30:
+            tier = "SAME_BRAND_DIFF_PRODUCT"
             conf = round(min(0.85, 0.55 + sim * 0.4), 2)
-            reason = f"Same brand {t_brand} (title sim {sim:.2f})"
+            reason = f"Same brand {t_brand}, different spec/pack/variant (sim {sim:.2f})"
+        elif include_category_related and t_ptype and c_ptype == t_ptype and sim >= 0.40 and (
+            t_pack_u == c_pack_u or not t_pack_u or not c_pack_u
+        ):
+            tier = "COMPARABLE_COMPETITOR"
+            conf = round(min(0.74, 0.45 + sim * 0.35), 2)
+            reason = f"Comparable {t_ptype} competitor ({c_brand}, sim {sim:.2f})"
         elif include_category_related and t_ptype and c_ptype == t_ptype and sim >= 0.25:
             tier = "CATEGORY_RELATED"
-            conf = round(min(0.64, 0.35 + sim * 0.4), 2)
-            reason = f"Same type {t_ptype} (alternative brand {c_brand})"
+            conf = round(min(0.60, 0.30 + sim * 0.35), 2)
+            reason = f"Category related {t_ptype} ({c_brand})"
         else:
             continue
 

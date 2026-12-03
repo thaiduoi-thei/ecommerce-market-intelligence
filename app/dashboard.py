@@ -298,15 +298,12 @@ def main() -> None:
                         st.success(f"Đã lưu Profile `{new_cfg.config_id}` ({len(shop_lines)} shops, {len(kw_list)} keywords).")
                         st.rerun()
 
-                if b_run.button("Run Research / Refresh Profile", type="primary"):
+                if b_run.button("Save & Run One-Click Research", type="primary"):
                     if not _is_write_allowed():
-                        st.warning("Public View: Live API Research bị khóa cho khách công khai để bảo vệ quota & dữ liệu. Vui lòng xem kết quả đã thu thập bên dưới hoặc mở khóa Admin trong Settings.")
+                        st.warning("Public View: Mở khóa Admin trong Settings để chạy Live Research.")
                     else:
-                        with st.spinner("Đang giải mã Shop và thu thập dữ liệu đa kênh..."):
-                            shop_reports = []
-                            for s_in in shop_lines:
-                                sr = discover_shop_products(repo, s_in, keywords=combined_kws, category_name=cat_name_sel, max_items=DEPTH_PRESETS[depth_label])
-                                shop_reports.append(sr)
+                        with st.spinner("Đang lưu Profile, thu thập đa Shop, tìm nhà bán & đối thủ..."):
+                            parsed_sids = [parse_shop_input(s).get("value", s) for s in shop_lines if parse_shop_input(s).get("value")]
                             cfg_run = ResearchConfig(
                                 config_id=prof_id_in.strip() or "CUSTOM_PROFILE",
                                 platform=platform_in,
@@ -315,16 +312,24 @@ def main() -> None:
                                 subcategory_name=subcat_sel,
                                 seed_keywords=combined_kws or [cat_name_sel],
                                 reference_brands=[b.strip() for b in brands_in.split(",") if b.strip()],
-                                specific_shop_ids=[parse_shop_input(s).get("value", s) for s in shop_lines],
+                                specific_shop_ids=parsed_sids,
                                 max_items=DEPTH_PRESETS[depth_label],
                                 category_rules=active_cfg.category_rules,
                             )
+                            repo.upsert_research_config(cfg_run)
+                            shop_reports = []
+                            for s_in in shop_lines:
+                                sr = discover_shop_products(repo, s_in, keywords=combined_kws, category_name=cat_name_sel, max_items=DEPTH_PRESETS[depth_label])
+                                shop_reports.append(sr)
                             run_res = run_pipeline(config=cfg_run, mode="auto", sync_excel=False, repo=repo)
+                            st.session_state["active_profile_shops"] = parsed_sids
+                            if parsed_sids:
+                                st.session_state["ctx_shop_input"] = parsed_sids[0]
                             st.cache_data.clear()
                             st.session_state["last_v2_research"] = {
                                 "shop_reports": shop_reports,
                                 "run_res": run_res,
-                                "kw_list": kw_list,
+                                "kw_list": combined_kws,
                             }
                             st.rerun()
 
