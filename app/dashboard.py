@@ -145,7 +145,7 @@ def _switch_workspace(target_nav_key: str, shop_input: str | None = None, produc
 
 
 def main() -> None:
-    if not Path(DB_PATH).exists():
+    if not str(DB_PATH).startswith("md:") and not Path(DB_PATH).exists():
         run_pipeline(mode="seed", sync_excel=True)
 
     if "pending_nav" in st.session_state:
