@@ -45,7 +45,7 @@ from src.analytics.queries import (
 from src.autonomous.campaign import CAMPAIGN_TYPES, get_active_campaign_context
 from src.autonomous.runner import run_autonomous_mode
 from src.collectors.shopee_category_guide import fetch_official_shopee_categories
-from src.config import ADDLIVETAG_API_KEY, DB_PATH, EXCEL_PATH, ResearchConfig
+from src.config import ADDLIVETAG_API_KEY, DB_PATH, EXCEL_PATH, PUBLIC_READONLY_MODE, ResearchConfig
 from src.db.repository import MarketRepository
 from src.excel_io.workbook import export_workbook_from_db, import_workbook_to_db
 from src.intelligence.adaptive_discovery import generate_initial_keywords
@@ -259,6 +259,14 @@ def main() -> None:
                             kw_list = [k.strip() for k in kw_in.split(",") if k.strip()]
 
                         try:
+                            # Enforce server-side cooldown & cap in public deployment mode
+                            if PUBLIC_READONLY_MODE:
+                                import time as _time
+                                last_ts = st.session_state.get("_last_public_api_ts", 0.0)
+                                if _time.time() - last_ts < 60.0:
+                                    raise RuntimeError("Public rate limit: please wait 60s between live API searches (showing cached DB results).")
+                                st.session_state["_last_public_api_ts"] = _time.time()
+                            req_limit = min(DEPTH_PRESETS[depth_label], 20) if PUBLIC_READONLY_MODE else DEPTH_PRESETS[depth_label]
                             before_keys = set(
                                 repo.query_df("SELECT product_key FROM product_master")["product_key"].to_list()
                             )
@@ -269,7 +277,7 @@ def main() -> None:
                                 category_name=subcat_sel or cat_name_sel,
                                 subcategory_name=subcat_sel,
                                 seed_keywords=kw_list,
-                                max_items=DEPTH_PRESETS[depth_label],
+                                max_items=req_limit,
                             )
                             run_res = run_pipeline(config=cfg, mode="auto", sync_excel=False, repo=repo)
                             after_keys = set(
@@ -609,46 +617,49 @@ def main() -> None:
                         )
 
                     # Discovery + Manual URL Mapping Actions
-                    act_l, act_r = st.columns(2)
-                    with act_l:
-                        if st.button("Tìm đối thủ qua API / Discover Competitors"):
-                            target_sub = df_all.filter(pl.col("product_key") == sel_pk)
-                            with st.spinner("Đang tìm đối thủ qua Addlivetag API..."):
-                                disc_res = discover_competitors_for_unmatched(repo, target_sub, target_shop_id=sid, max_queries=3, per_query_limit=25)
-                            st.success(f"Đã chạy {disc_res['queries_run']} truy vấn, phát hiện {disc_res['new_competitors_discovered']} sản phẩm đối thủ.")
-                            st.rerun()
+                    if PUBLIC_READONLY_MODE:
+                        st.info("Chế độ xem công khai / Public View: Chỉnh sửa mapping và thu thập hàng loạt được khóa để bảo vệ dữ liệu.")
+                    else:
+                        act_l, act_r = st.columns(2)
+                        with act_l:
+                            if st.button("Tìm đối thủ qua API / Discover Competitors"):
+                                target_sub = df_all.filter(pl.col("product_key") == sel_pk)
+                                with st.spinner("Đang tìm đối thủ qua Addlivetag API..."):
+                                    disc_res = discover_competitors_for_unmatched(repo, target_sub, target_shop_id=sid, max_queries=3, per_query_limit=25)
+                                st.success(f"Đã chạy {disc_res['queries_run']} truy vấn, phát hiện {disc_res['new_competitors_discovered']} sản phẩm đối thủ.")
+                                st.rerun()
 
-                    with act_r:
-                        with st.form("manual_comp_url_form"):
-                            comp_url_in = st.text_input("Gán link đối thủ / Map Competitor Product URL", placeholder="https://shopee.vn/...-i.123456.789012")
-                            if st.form_submit_button("Save Competitor Mapping"):
-                                if not comp_url_in.strip():
-                                    st.error("Vui lòng nhập Shopee Product URL của đối thủ.")
-                                else:
-                                    with st.spinner("Đang lấy thông tin sản phẩm đối thủ..."):
-                                        url_df = enrich_urls_via_addlivetag(comp_url_in.strip(), category_name="Pet Health")
-                                    if url_df.is_empty():
-                                        st.error("Không thể lấy dữ liệu từ URL này qua Addlivetag API.")
+                        with act_r:
+                            with st.form("manual_comp_url_form"):
+                                comp_url_in = st.text_input("Gán link đối thủ / Map Competitor Product URL", placeholder="https://shopee.vn/...-i.123456.789012")
+                                if st.form_submit_button("Save Competitor Mapping"):
+                                    if not comp_url_in.strip():
+                                        st.error("Vui lòng nhập Shopee Product URL của đối thủ.")
                                     else:
-                                        cfg_use = repo.get_active_research_config("NEXGARD_FRONTLINE_VN") or ResearchConfig()
-                                        enriched_comp = enrich_product_intelligence(url_df, cfg_use)
-                                        repo.upsert_sellers(enriched_comp)
-                                        repo.upsert_products(enriched_comp)
-                                        repo.upsert_variants(enriched_comp)
-                                        comp_pk = str(enriched_comp.item(0, "product_key"))
-                                        group_key = str(sel_row.get("canonical_product_id") or f"manual_pair:{sel_pk}")
-                                        t_src = df_all.filter(pl.col("product_key") == sel_pk).row(0, named=True)
-                                        maps = [
-                                            {"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": sel_pk, "field_name": "canonical_product_id", "override_value": group_key, "notes": "Manual competitor link"},
-                                            {"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": comp_pk, "field_name": "canonical_product_id", "override_value": group_key, "notes": f"Mapped to {sel_pk}"},
-                                        ]
-                                        if t_src.get("pack_size_value") is None:
-                                            maps.append({"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": sel_pk, "field_name": "pack_size_value", "override_value": "1"})
-                                        if not t_src.get("target_animal"):
-                                            maps.append({"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": sel_pk, "field_name": "target_animal", "override_value": "Dog"})
-                                        repo.apply_manual_mappings(maps)
-                                        st.success("Đã lưu đối chiếu đối thủ vào DuckDB.")
-                                        st.rerun()
+                                        with st.spinner("Đang lấy thông tin sản phẩm đối thủ..."):
+                                            url_df = enrich_urls_via_addlivetag(comp_url_in.strip(), category_name="Pet Health")
+                                        if url_df.is_empty():
+                                            st.error("Không thể lấy dữ liệu từ URL này qua Addlivetag API.")
+                                        else:
+                                            cfg_use = repo.get_active_research_config("NEXGARD_FRONTLINE_VN") or ResearchConfig()
+                                            enriched_comp = enrich_product_intelligence(url_df, cfg_use)
+                                            repo.upsert_sellers(enriched_comp)
+                                            repo.upsert_products(enriched_comp)
+                                            repo.upsert_variants(enriched_comp)
+                                            comp_pk = str(enriched_comp.item(0, "product_key"))
+                                            group_key = str(sel_row.get("canonical_product_id") or f"manual_pair:{sel_pk}")
+                                            t_src = df_all.filter(pl.col("product_key") == sel_pk).row(0, named=True)
+                                            maps = [
+                                                {"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": sel_pk, "field_name": "canonical_product_id", "override_value": group_key, "notes": "Manual competitor link"},
+                                                {"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": comp_pk, "field_name": "canonical_product_id", "override_value": group_key, "notes": f"Mapped to {sel_pk}"},
+                                            ]
+                                            if t_src.get("pack_size_value") is None:
+                                                maps.append({"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": sel_pk, "field_name": "pack_size_value", "override_value": "1"})
+                                            if not t_src.get("target_animal"):
+                                                maps.append({"mapping_type": "manual_correction", "platform": "shopee_vn", "target_key": sel_pk, "field_name": "target_animal", "override_value": "Dog"})
+                                            repo.apply_manual_mappings(maps)
+                                            st.success("Đã lưu đối chiếu đối thủ vào DuckDB.")
+                                            st.rerun()
 
                     if not cand_df.is_empty():
                         with st.expander(f"Sản phẩm tương tự chưa xác nhận / Alternative Candidates ({cand_df.height})", expanded=False):
@@ -792,14 +803,19 @@ def main() -> None:
                 render_bar(get_brand_landscape(df_scope.filter(pl.col("brand") != "Unclassified")).head(12), "brand", "listings", "median_price", "Top Brands")
 
             with t_ex:
-                b1, b2 = st.columns(2)
-                if b1.button("Import Manual Edits from Excel"):
-                    st.success(f"Imported: {import_workbook_to_db(repo, EXCEL_PATH)}")
-                if b2.button("Export Master Workbook to Excel"):
-                    st.success(f"Exported to {export_workbook_from_db(repo, EXCEL_PATH, import_existing_first=True)}")
+                if PUBLIC_READONLY_MODE:
+                    st.info("Public View: Import Excel bị khóa; bạn vẫn có thể xem và tải báo cáo.")
+                else:
+                    b1, b2 = st.columns(2)
+                    if b1.button("Import Manual Edits from Excel"):
+                        st.success(f"Imported: {import_workbook_to_db(repo, EXCEL_PATH)}")
+                    if b2.button("Export Master Workbook to Excel"):
+                        st.success(f"Exported to {export_workbook_from_db(repo, EXCEL_PATH, import_existing_first=True)}")
 
             with t_sch:
-                if st.button("Run Daily Price Refresh Now", type="primary"):
+                if PUBLIC_READONLY_MODE:
+                    st.info("Public View: Chạy refresh thủ công bị khóa; lịch tự động chạy qua GitHub Actions / Admin.")
+                elif st.button("Run Daily Price Refresh Now", type="primary"):
                     r_auto = run_autonomous_mode("daily_price_refresh", request_budget=2, max_items=100, repo=repo)
                     st.success(f"Completed: {r_auto['items_processed']} items refreshed in {r_auto['runtime_seconds']}s.")
                 sched_df = get_schedule_job_states(repo)
@@ -811,27 +827,28 @@ def main() -> None:
             with t_camp:
                 ctx = get_active_campaign_context(repo)
                 st.write(f"Operating Mode: **{ctx['operating_mode']}** (Asia/Ho_Chi_Minh)")
-                with st.form("camp_settings_form"):
-                    c1, c2, c3 = st.columns(3)
-                    c_id = c1.text_input("Campaign ID", value="camp_1212")
-                    c_name = c2.text_input("Campaign Name", value="12.12 Campaign")
-                    c_type = c3.selectbox("Type", CAMPAIGN_TYPES)
-                    c4, c5, c6, c7 = st.columns(4)
-                    c_start = c4.text_input("Start", value="2026-12-12 00:00:00")
-                    c_end = c5.text_input("End", value="2026-12-12 23:59:59")
-                    s_start = c6.text_input("Slot Start", value="12:00")
-                    s_end = c7.text_input("Slot End", value="14:00")
-                    if st.form_submit_button("Save Campaign"):
-                        repo.upsert_campaign(c_id, c_name, c_type, c_start, c_end)
-                        repo.upsert_time_slot(f"{c_id}_{s_start.replace(':', '')}", c_id, f"Slot {s_start}-{s_end}", s_start, s_end)
-                        st.success("Campaign saved.")
+                if not PUBLIC_READONLY_MODE:
+                    with st.form("camp_settings_form"):
+                        c1, c2, c3 = st.columns(3)
+                        c_id = c1.text_input("Campaign ID", value="camp_1212")
+                        c_name = c2.text_input("Campaign Name", value="12.12 Campaign")
+                        c_type = c3.selectbox("Type", CAMPAIGN_TYPES)
+                        c4, c5, c6, c7 = st.columns(4)
+                        c_start = c4.text_input("Start", value="2026-12-12 00:00:00")
+                        c_end = c5.text_input("End", value="2026-12-12 23:59:59")
+                        s_start = c6.text_input("Slot Start", value="12:00")
+                        s_end = c7.text_input("Slot End", value="14:00")
+                        if st.form_submit_button("Save Campaign"):
+                            repo.upsert_campaign(c_id, c_name, c_type, c_start, c_end)
+                            repo.upsert_time_slot(f"{c_id}_{s_start.replace(':', '')}", c_id, f"Slot {s_start}-{s_end}", s_start, s_end)
+                            st.success("Campaign saved.")
                 camp_df = get_campaign_calendar(repo)
                 if not camp_df.is_empty():
                     st.dataframe(camp_df.to_pandas(), width="stretch", hide_index=True)
 
             with t_api:
                 st.write(f"Addlivetag API Key Configured: **{'Yes' if bool(ADDLIVETAG_API_KEY) else 'No'}**")
-                if st.button("Sync Official Shopee Category Master"):
+                if not PUBLIC_READONLY_MODE and st.button("Sync Official Shopee Category Master"):
                     cats_df, cat_rep = fetch_official_shopee_categories()
                     up = repo.upsert_official_categories(cats_df)
                     repo.reconcile_official_vs_addlivetag()

@@ -52,6 +52,7 @@ ADDLIVETAG_BASE_URL = _get_setting("ADDLIVETAG_BASE_URL", "https://data.addlivet
 REQUEST_TIMEOUT_SECONDS = float(_get_setting("REQUEST_TIMEOUT_SECONDS", "20"))
 RATE_LIMIT_RPS = float(_get_setting("RATE_LIMIT_RPS", "2.0"))
 CACHE_TTL_SECONDS = int(_get_setting("CACHE_TTL_SECONDS", "10800"))
+PUBLIC_READONLY_MODE = _get_setting("PUBLIC_READONLY_MODE", "false").lower() in ("1", "true", "yes")
 
 
 class ResearchConfig(BaseModel):
